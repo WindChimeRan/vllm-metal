@@ -28,16 +28,16 @@ from tests.test_inkling2_dspark import _keep_target_fp32, _tiny_raw_config
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.runtime.inkling2 import Inkling2Plan
 from vllm_metal.compat import register_model_compat
-from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
-from vllm_metal.v1.dflash2 import (
+from vllm_metal.v1.model_runner import RequestState
+from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.block_draft_proposer import BlockDraftProposer
+from vllm_metal.v1.spec_decode.dflash2 import (
     DFlash2DraftModel,
     dflash2_spec,
     load_dflash2,
     parse_dflash2_config,
 )
-from vllm_metal.v1.model_runner import RequestState
-from vllm_metal.v1.proposer import ProposeContext
-from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
+from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
 def _tiny_speculators_dflash2_raw(*, sample_from_anchor: bool = True) -> dict:
