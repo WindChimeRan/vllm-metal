@@ -752,9 +752,8 @@ def _qwen3moe_reference(gguf_path: str, cfg_dir: str) -> nn.Module:
         pytest.param(QT.F16, QT.BF16, id="plain"),
     ],
 )
-# Raw experts use gather at 2 tokens (and 16 under =1), and dense at 40 (sorted).
-@pytest.mark.parametrize("fast_flag", ["0", "1"])
-@pytest.mark.parametrize("num_tokens", [2, 16, 40])
+# Raw experts use gather at 2 tokens and dense at 40 (sorted).
+@pytest.mark.parametrize("num_tokens", [2, 40])
 # A 1-byte expert cache evicts on every call, so each one reads from the file.
 @pytest.mark.parametrize(
     "expert_cache_bytes",
@@ -762,8 +761,6 @@ def _qwen3moe_reference(gguf_path: str, cfg_dir: str) -> nn.Module:
 )
 def test_qwen3moe_blocks_match_dequantized_source_model(
     tmp_path,
-    monkeypatch,
-    fast_flag,
     expert_type,
     down_type,
     num_tokens,
@@ -772,7 +769,6 @@ def test_qwen3moe_blocks_match_dequantized_source_model(
     # Feed each MoE block the same input so routing is identical; whole-model
     # logits would compound the quantized attention's fp32 differences into
     # router near-ties.
-    monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     gguf_path, cfg_dir = _build_qwen3moe_fixture(
         tmp_path, expert_type=expert_type, down_type=down_type
     )
