@@ -119,7 +119,7 @@ def run_child(
 
     def spy(self, logits, decode_reqs, decode_segments):
         out = orig(self, logits, decode_reqs, decode_segments)
-        for segment, ids in zip(decode_segments, out, strict=True):
+        for segment, ids in zip(decode_segments, out.token_ids, strict=True):
             verify_stats.append(
                 {
                     "case": active_tag,

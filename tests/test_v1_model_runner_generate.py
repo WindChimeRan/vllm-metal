@@ -273,9 +273,7 @@ class TestV1MetalModelRunnerGenerate:
     ) -> None:
         monkeypatch.setattr(mr, "entry_points", lambda **_: ())
         runner = mr.MetalModelRunner(runner_config)
-        state = SimpleNamespace(
-            sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
-        )
+        state = mr.RequestState([6], 0, SamplingParams(temperature=0.7))
         segment = mr.PagedDecodeSegment(
             req_id="r0",
             input_token_ids=(6, 7),
@@ -1229,22 +1227,31 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert runner._paged_request_seq_lens["r0"] == 3
 
     @pytest.mark.parametrize("temperature", [0.0, 0.7])
-    def test_plain_decode_alongside_drafts(self, temperature) -> None:
+    def test_correction_drops_unused_scores_before_plain_decode(
+        self, temperature
+    ) -> None:
         runner = self._make_runner()
         draft = self._make_state([1, 6])
         plain = self._make_state([2, 3], temperature=temperature)
+        draft.sampling_params.logprob_token_ids = [9]
+        plain.sampling_params.logprobs = 0
         plain.sampling_params.top_k = 1
         self._install_paged_state(
             runner,
             [("draft", draft), ("plain", plain)],
-            self._make_logits([7, 9, 4]),
-            self._make_scheduler_output({"draft": 2, "plain": 1}, {"draft": [7]}),
+            self._make_logits([7, 9, 11, 4]),
+            self._make_scheduler_output({"draft": 3, "plain": 1}, {"draft": [7, 8]}),
         )
 
         output = runner.sample_tokens(None)
 
         assert output.req_ids == ["draft", "plain"]
         assert output.sampled_token_ids == [[7, 9], [4]]
+        assert output.logprobs.slice_request(0).logprob_token_ids.tolist() == [
+            [7, 9],
+            [9, 9],
+        ]
+        assert output.logprobs.slice_request(1).logprob_token_ids[:, 0].tolist() == [4]
         assert draft.token_ids == [1, 6, 7, 9]
         assert plain.token_ids == [2, 3, 4]
         assert runner._native_sampling_step == int(temperature > 0)
@@ -1366,7 +1373,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert output.sampled_token_ids == [[6], [3, 4], [7, 9], [5]]
         assert draft.token_ids == [3, 4, 7, 9]
         assert last.token_ids == [2, 3, 5]
-        assert runner._native_sampling_step == 1 + int(draft_temperature > 0)
+        assert runner._native_sampling_step == 1
 
 
 class TestV1MetalModelRunnerExecuteModel:

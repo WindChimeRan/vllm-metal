@@ -425,16 +425,14 @@ def test_no_cache_hit_ingests_the_whole_committed_range() -> None:
     assert model.input_lens[0] == PROMPT_LEN
 
 
-@pytest.mark.parametrize(
-    "options", [{"logprobs": 0}, {"max_tokens": 1}, {"max_tokens": 2}]
-)
-def test_ineligible_request_ingests_but_never_drafts(options) -> None:
+@pytest.mark.parametrize("max_tokens", [1, 2])
+def test_short_budget_ingests_but_never_drafts(max_tokens) -> None:
     """Ineligible requests still ingest committed KV without running lookahead."""
     model = StubDraftModel()
     proposer = _proposer(model)
     state = _request_state(
         scheduler_block_ids=[0, 1],
-        sampling_params=SamplingParams(temperature=0, **options),
+        sampling_params=SamplingParams(temperature=0, max_tokens=max_tokens),
     )
     state.generated_tokens = 1
     drafts = proposer.propose(

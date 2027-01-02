@@ -21,10 +21,9 @@ vllm serve mlx-community/Qwen3-4B-4bit \
     --speculative-config '{"method":"dflash","model":"z-lab/Qwen3-4B-DFlash-b16","num_speculative_tokens":3}'
 ```
 
-Requests with penalties, token constraints, or sample logprobs are not drafted
-and use ordinary target sampling. The current serving path requires a
-single-device Qwen3 text target, matching FP16 or BF16 target/draft activation
-precision, and a native cache block size (8, 16, or 32).
+Requests with grammar constraints use ordinary target sampling.
+DFlash requires a single-device Qwen3 text target, matching FP16 or BF16
+target and draft activation precision, and a native cache block size (8, 16, or 32).
 LoRA, TurboQuant, and KV offloading fail explicitly. Remove
 `--kv-offloading-size` and any offloading connector from `--kv-transfer-config`;
 the Metal offloader does not support restoring the target and draft cache groups.
@@ -133,8 +132,8 @@ bitwise losslessness or a speedup; the broader numerical limitations below remai
 The lifecycle tests check target-only parity, page boundaries, chunked prefill,
 acceptance and rejection, constrained-cache preemption, cancellation, and
 context-limit fallback. They also cover EOS, stop tokens, short output budgets,
-and mixed batches with sampling/logprob fallback, including cache-page release
-after completion.
+and mixed batches with output logprobs, including cache-page release after
+completion.
 The scheduled-width test covers shrinking/growing blocks, consecutive K=0 steps,
 cancellation, and preemption/recomputation. The parity tool records selected
 widths and verified drafts; a configured K=0 batch need not verify any drafts.

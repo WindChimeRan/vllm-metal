@@ -43,7 +43,7 @@ def _run_lookahead_lifecycle(prefix_caching, target_model="Qwen/Qwen3-0.6B"):
 
     def verify(logits, requests, segments):
         outputs = original_verify(logits, requests, segments)
-        for segment, tokens in zip(segments, outputs, strict=True):
+        for segment, tokens in zip(segments, outputs.token_ids, strict=True):
             stats["drafted"] += len(segment.draft_token_ids)
             stats["accepted"] += len(tokens) - 1
         return outputs

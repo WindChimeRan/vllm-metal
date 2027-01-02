@@ -80,12 +80,13 @@ array gumbel_sample_primitive_fn(
 }
 
 // MLX keeps the input logits available to other graph consumers.
-class SamplingFilterPrimitive : public Primitive {
+template <bool Filter>
+class SamplingTransform : public Primitive {
  public:
   using Primitive::Primitive;
 
   void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
-    throw std::runtime_error("SamplingFilterPrimitive only supports GPU");
+    throw std::runtime_error("SamplingTransform only supports GPU");
   }
 
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
@@ -94,29 +95,74 @@ class SamplingFilterPrimitive : public Primitive {
     auto s = stream();
     auto& device = metal::device(s.device);
     auto* library = device.get_library("sampling_kern");
-    auto name = "sampling_filter_" + dtype_to_metal(inputs[0].dtype());
+    auto name = (Filter ? "sampling_filter_" : "apply_penalties_") +
+        dtype_to_metal(inputs[0].dtype());
     auto* kernel = device.get_kernel(name, library, name, {});
     auto& encoder = metal::get_command_encoder(s);
     encoder.set_compute_pipeline_state(kernel);
     for (int i = 0; i < 5; ++i) encoder.set_input_array(inputs[i], i);
     encoder.set_output_array(output, 5);
-    uint32_t vocab_size = static_cast<uint32_t>(inputs[0].shape(1));
-    encoder.set_bytes(vocab_size, 6);
-    encoder.dispatch_threadgroups(
-        MTL::Size::Make(inputs[0].shape(0), 1, 1),
-        MTL::Size::Make(kSamplingFilterThreadgroupSize, 1, 1));
+    uint32_t vocab = inputs[0].shape(1);
+    encoder.set_bytes(vocab, 6);
+    if constexpr (Filter) {
+      encoder.dispatch_threadgroups(
+          MTL::Size::Make(output.shape(0), 1, 1),
+          MTL::Size::Make(kSamplingFilterThreadgroupSize, 1, 1));
+    } else {
+      encoder.dispatch_threads(MTL::Size::Make(vocab, inputs[3].shape(0), 1),
+                               MTL::Size::Make(256, 1, 1));
+    }
   }
 
-  const char* name() const override { return "SamplingFilterPrimitive"; }
+  const char* name() const override { return Filter ? "SamplingFilter" : "SamplingPenalties"; }
   bool is_equivalent(const Primitive&) const override { return true; }
 };
+
+using SamplingFilterPrimitive = SamplingTransform<true>;
+using SamplingPenaltiesPrimitive = SamplingTransform<false>;
+
+static void check_sampling_logits(const array& logits) {
+  if (logits.ndim() != 2 || logits.shape(0) == 0 || logits.shape(1) == 0 ||
+      (logits.dtype() != float32 && logits.dtype() != float16 && logits.dtype() != bfloat16))
+    throw std::invalid_argument("sampling: expected nonempty fp16/bf16/fp32 [rows, vocab] logits");
+}
+
+array sampling_penalties_primitive_fn(
+    const array& logits, const std::vector<PenaltyWindow>& windows) {
+  check_sampling_logits(logits);
+  std::vector<array> histories;
+  std::vector<float> penalties;
+  std::vector<int> spans, tokens;
+  for (const auto& [history, rep, freq, presence, drafts] : windows) {
+    int slot = -1;
+    if (history) {
+      if (history->ndim() != 1 || history->shape(0) != logits.shape(1) ||
+          history->dtype() != int32)
+        throw std::invalid_argument("expected one int32 penalty count per vocabulary entry");
+      slot = static_cast<int>(histories.size());
+      histories.push_back(*history);
+      penalties.insert(penalties.end(), {rep, freq, presence});
+    }
+    int start = static_cast<int>(tokens.size());
+    tokens.push_back(-1);  // The first row sees only committed history.
+    tokens.insert(tokens.end(), drafts.begin(), drafts.end());
+    spans.insert(spans.end(), {start, static_cast<int>(tokens.size()), slot});
+  }
+  if (histories.empty() || tokens.size() != static_cast<size_t>(logits.shape(0)))
+    throw std::invalid_argument("penalty windows must cover the packed logits");
+
+  auto s = default_stream(Device::gpu);
+  return array(logits.shape(), float32, std::make_shared<SamplingPenaltiesPrimitive>(s),
+      {contiguous(logits), contiguous(stack(histories, 0, s)),
+       array(penalties.data(), {static_cast<int>(histories.size()), 3}, float32),
+       array(spans.data(), {static_cast<int>(windows.size()), 3}, int32),
+       array(tokens.data(), {logits.shape(0)}, int32)});
+}
 
 array sampling_filter_primitive_fn(
     const array& logits, const array& temperatures, const array& top_k,
     const array& top_p, const array& min_p) {
-  if (logits.ndim() != 2 || logits.shape(0) == 0 || logits.shape(1) == 0 ||
-      (logits.dtype() != float32 && logits.dtype() != float16 && logits.dtype() != bfloat16))
-    throw std::invalid_argument("sampling_filter: expected nonempty fp16/bf16/fp32 [rows, vocab] logits");
+  check_sampling_logits(logits);
   for (const auto* value : {&temperatures, &top_k, &top_p, &min_p})
     if (value->ndim() != 1 || value->shape(0) != logits.shape(0))
       throw std::invalid_argument("sampling_filter: one temperature, top-k, top-p and min-p per row required");

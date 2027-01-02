@@ -77,7 +77,7 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
         tokenizer.encode("Explain how a computer works. " * 20)[:33],
     ]
     # Preserve the original boundary/pressure budgets. The extra 33-token
-    # prompt supplies the 16-token fallback below; longer continuations can
+    # prompt supplies the 16-token scored request below; longer continuations can
     # hit the existing BF16 target batch-shape near ties (also on upstream).
     budgets = [32, 32, 32, 48, 48, 16]
     sampling = SamplingParams(temperature=0, max_tokens=48, ignore_eos=True)
@@ -179,7 +179,7 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
         def record_verify(logits, requests, segments):
             result = verify(logits, requests, segments)
             states = dict(requests)
-            for segment, tokens in zip(segments, result, strict=True):
+            for segment, tokens in zip(segments, result.token_ids, strict=True):
                 state = states[segment.req_id]
                 limit = state.sampling_params.max_tokens
                 assert limit is None or len(tokens) <= limit - state.generated_tokens
@@ -317,23 +317,23 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
         assert eos.finish_reason == "stop"
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
 
-        mixed = {"decode_prefill": False, "spec_plain": False}
+        mixed = {"decode_prefill": False, "scored_draft": False}
         sample = runner._sample_paged_batch
 
         def record_mixed(*args, **kwargs):
             state = runner._execute_model_state
             segments = state.decode_segments
             mixed["decode_prefill"] |= bool(segments and state.prefill_reqs)
-            mixed["spec_plain"] |= any(s.draft_token_ids for s in segments) and any(
-                not s.draft_token_ids for s in segments
+            mixed["scored_draft"] |= any(
+                segment.draft_token_ids and req.sampling_params.logprobs is not None
+                for segment, (_, req) in zip(segments, state.decode_reqs, strict=True)
             )
             return sample(*args, **kwargs)
 
         runner._sample_paged_batch = record_mixed
         for temperature in (0, 0.7):
-            mixed.update(decode_prefill=False, spec_plain=False)
-            drafted = stats["drafted"]
-            # The 33-token fallback spans two prefill chunks, then decodes
+            mixed.update(decode_prefill=False, scored_draft=False)
+            # The 33-token prompt spans two prefill chunks, then decodes
             # while the greedy request is still live even with K=7 drafting.
             results = llm.generate(
                 [{"prompt_token_ids": prompts[i]} for i in (0, 5)],
@@ -350,18 +350,15 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
                 use_tqdm=False,
             )
             assert list(results[0].outputs[0].token_ids) == baseline[0]
-            fallback = results[1].outputs[0]
-            assert len(fallback.token_ids) == len(fallback.logprobs) == 16
+            scored = results[1].outputs[0]
+            assert len(scored.token_ids) == len(scored.logprobs) == 16
             assert all(
                 math.isfinite(row[token].logprob)
-                for token, row in zip(
-                    fallback.token_ids, fallback.logprobs, strict=True
-                )
+                for token, row in zip(scored.token_ids, scored.logprobs, strict=True)
             )
             if temperature == 0:
-                assert list(fallback.token_ids) == baseline[5][:16]
+                assert list(scored.token_ids) == baseline[5][:16]
             assert all(mixed.values()), mixed
-            assert stats["drafted"] > drafted
             assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
     finally:
         engine.engine_core.shutdown()

@@ -5,15 +5,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.outputs import LogprobsLists
 
-from vllm_metal.v1.sampling_batch import (
-    SamplingBatch,
-    needs_history,
-)
+from vllm_metal.v1.sampling_batch import SamplingBatch
 from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
@@ -22,12 +20,6 @@ if TYPE_CHECKING:
 
     from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
-
-
-_UNSUPPORTED_SAMPLING = (
-    "Speculative verification on Metal does not support penalties, bad words "
-    "or sample logprobs."
-)
 
 
 def is_supported_hybrid_spec_method(
@@ -71,19 +63,19 @@ class PagedDecodeSegment:
             )
 
 
-class SpeculativeDecodeController:
-    """Without an RNG key source only greedy requests can draft."""
+class VerifiedDecode(NamedTuple):
+    token_ids: list[list[int]]
+    logprobs: LogprobsLists | None
 
+
+class SpeculativeDecodeController:
     def __init__(
-        self, next_native_rng_key: Callable[[], mx.array] | None = None
+        self,
+        next_native_rng_key: Callable[[], mx.array] | None = None,
+        logprobs_mode: str = "raw_logprobs",
     ) -> None:
         self._next_native_rng_key = next_native_rng_key
-
-    @staticmethod
-    def _can_verify(params: SamplingParams) -> bool:
-        # History would need to include each draft prefix, and scores would
-        # need to follow the accepted tokens through the output processor.
-        return not needs_history(params) and params.num_logprobs is None
+        self._logprobs_mode = logprobs_mode
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -146,8 +138,7 @@ class SpeculativeDecodeController:
                     "validated on hybrid GDN targets yet)."
                 )
 
-        request_by_id = dict(decode_reqs)
-        unexpected = spec_tokens.keys() - request_by_id.keys()
+        unexpected = spec_tokens.keys() - {req_id for req_id, _ in decode_reqs}
         if unexpected:
             raise ValueError(
                 "Speculative decode scheduler handoff referenced requests "
@@ -171,8 +162,6 @@ class SpeculativeDecodeController:
                     f"token accounting for {req_id!r}: expected "
                     f"{expected_num_scheduled}, got {actual_num_scheduled}"
                 )
-            if not self._can_verify(request_by_id[req_id].sampling_params):
-                raise NotImplementedError(_UNSUPPORTED_SAMPLING)
 
     def build_decode_segments(
         self,
@@ -210,67 +199,41 @@ class SpeculativeDecodeController:
     def verify(
         self,
         logits: mx.array,
-        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_reqs: Sequence[tuple[str, RequestState]],
         decode_segments: Sequence[PagedDecodeSegment],
-    ) -> list[list[int]]:
-        """Return matching target draws through the first correction or bonus."""
-        if len(decode_reqs) != len(decode_segments):
-            raise ValueError("decode_reqs and decode_segments must have equal length")
-
-        if not decode_segments:
-            return []
-
-        params = []
-        for (req_id, state), segment in zip(decode_reqs, decode_segments, strict=True):
-            if req_id != segment.req_id:
+    ) -> VerifiedDecode:
+        """Sample the packed decode prefix, including one row per undrafted request."""
+        end = 0
+        for (req_id, _), segment in zip(decode_reqs, decode_segments, strict=True):
+            if req_id != segment.req_id or segment.start_row != end:
                 raise ValueError(
-                    "Speculative decode verification received mismatched request "
-                    f"metadata: {req_id!r} != {segment.req_id!r}"
+                    "Verification windows must follow packed request order"
                 )
-            if not self._can_verify(state.sampling_params):
-                raise NotImplementedError(_UNSUPPORTED_SAMPLING)
-            params.append(state.sampling_params)
-
-        # Undrafted requests can leave gaps between verification windows.
-        first = decode_segments[0].start_row
-        widths = [segment.num_query_tokens for segment in decode_segments]
-        end = first
-        for segment in decode_segments:
-            if segment.start_row != end:
-                indices = [
-                    i
-                    for seg in decode_segments
-                    for i in range(seg.start_row, seg.start_row + seg.num_query_tokens)
-                ]
-                packed = logits[0, mx.array(indices)]
-                break
             end += segment.num_query_tokens
-        else:
-            packed = logits[0, first:end]
-        target_tokens, _ = SamplingBatch.sample(
-            packed,
-            params,
+
+        result = SamplingBatch.from_requests(
+            logits[0, :end],
+            [state for _, state in decode_reqs],
+            drafts=[segment.draft_token_ids for segment in decode_segments],
             next_native_rng_key=self._next_native_rng_key,
-            output_lengths=[state.generated_tokens for _, state in decode_reqs],
-            row_counts=widths,
-        )
-        mx.eval(target_tokens)
-        flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
-
-        sampled_token_ids: list[list[int]] = []
-        first_row = 0
+            logprobs_mode=self._logprobs_mode,
+        ).resolve()
+        sampled = []
         for segment in decode_segments:
-            row_tokens = flat_target_tokens[
-                first_row : first_row + segment.num_query_tokens
-            ]
-            first_row += segment.num_query_tokens
-            for i, draft in enumerate(segment.draft_token_ids):
-                if row_tokens[i] != draft:
-                    row_tokens = row_tokens[: i + 1]
+            start = segment.start_row
+            end = start + 1
+            for draft in segment.draft_token_ids:
+                if result.token_ids[end - 1] != draft:
                     break
-            sampled_token_ids.append(row_tokens)
+                end += 1
+            sampled.append(result.token_ids[start:end])
 
-        return sampled_token_ids
+        scores = result.logprobs
+        if scores is not None:
+            scores = scores._replace(
+                cu_num_generated_tokens=[seg.start_row for seg in decode_segments]
+            )
+        return VerifiedDecode(sampled, scores)
 
     def draft_limit(
         self,
@@ -290,8 +253,6 @@ class SpeculativeDecodeController:
             params.eos_token_id in sampled_ids
             or not params.stop_token_ids_set.isdisjoint(sampled_ids)
         ):
-            return 0
-        if not self._can_verify(params):
             return 0
         return limit
 

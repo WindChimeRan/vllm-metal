@@ -134,3 +134,41 @@ template [[host_name("mask_stops_half")]] kernel void mask_stops<half>(MASK_STOP
 template [[host_name("mask_stops_bfloat16_t")]] kernel void mask_stops<bfloat>(MASK_STOPS_ARGS(bfloat));
 template [[host_name("mask_stops_float")]] kernel void mask_stops<float>(MASK_STOPS_ARGS(float));
 #undef MASK_STOPS_ARGS
+
+// The low bit records prompt membership. Each committed output adds two.
+// A verification row sees only the draft tokens preceding its target.
+#define PENALTY_ARGS(T) \
+    const device T* logits [[buffer(0)]], \
+    const device uint* history [[buffer(1)]], \
+    const device packed_float3* penalties [[buffer(2)]], \
+    const device packed_int3* windows [[buffer(3)]], \
+    const device int* draft_ids [[buffer(4)]], \
+    device float* output [[buffer(5)]], \
+    constant uint& vocab [[buffer(6)]], \
+    uint2 pos [[thread_position_in_grid]]
+
+template <typename T>
+kernel void apply_penalties(PENALTY_ARGS(T)) {
+    const uint token = pos.x;
+    const int3 window = windows[pos.y];
+    const int request = window.z;
+    const uint state = request < 0 ? 0 : history[size_t(request) * vocab + token];
+    uint count = state >> 1;
+    for (int row = window.x; row < window.y; ++row) {
+        size_t index = size_t(row) * vocab + token;
+        float value = float(logits[index]);
+        count += draft_ids[row] == int(token);
+        if (request >= 0 && (state || count)) {
+            float3 p = penalties[request];
+            value = value > 0 ? value / p.x : value * p.x;
+            if (count)
+                value = value - p.y * count - p.z;
+        }
+        output[index] = value;
+    }
+}
+
+template [[host_name("apply_penalties_half")]] kernel void apply_penalties<half>(PENALTY_ARGS(half));
+template [[host_name("apply_penalties_bfloat16_t")]] kernel void apply_penalties<bfloat>(PENALTY_ARGS(bfloat));
+template [[host_name("apply_penalties_float")]] kernel void apply_penalties<float>(PENALTY_ARGS(float));
+#undef PENALTY_ARGS

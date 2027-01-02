@@ -6,6 +6,8 @@ from math import isqrt
 
 import mlx.core as mx
 
+LOGITS_MODES = ("raw_logits", "processed_logits")
+
 
 def _top_ids(logits: mx.array, k: int) -> mx.array:
     rows, vocab = logits.shape
@@ -57,7 +59,7 @@ def token_scores(
 
     values = mx.take_along_axis(logits, ids, axis=1)
     ranks = mx.sum(logits >= values[:, :1], axis=1).astype(mx.int32)
-    if mode in ("raw_logprobs", "processed_logprobs"):
+    if mode not in LOGITS_MODES:
         peak = mx.max(logits, axis=1, keepdims=True)
         values = (values - peak) - mx.log(
             mx.sum(mx.exp(logits - peak), axis=1, keepdims=True)

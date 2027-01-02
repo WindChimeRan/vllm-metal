@@ -207,6 +207,8 @@ NB_MODULE(_paged_ops, m) {
            "Consume sampling rows in place. Read only the returned array after masking.");
   m.def("make_stop_token_mask", &make_stop_token_mask, nb::arg("spans"),
         "Pack disjoint logits windows with their stop IDs and grammar flags.");
+  m.def("sampling_penalties", &sampling_penalties_primitive_fn,
+        nb::arg("logits"), nb::arg("windows"));
   m.def("sampling_filter", &sampling_filter_primitive_fn,
         nb::arg("logits"), nb::arg("temperatures"), nb::arg("top_k"),
         nb::arg("top_p"), nb::arg("min_p"),

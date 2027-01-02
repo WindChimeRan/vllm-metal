@@ -143,14 +143,10 @@ class TestSampling:
         logits = mx.array(
             [[5, 4, 1], [5, 4, 1], [-mx.inf, 2, 3], [1, 2, 3]], dtype=dtype
         )
-        tokens, _ = SamplingBatch.sample(
-            logits,
-            params,
-            next_native_rng_key=None,
-            output_lengths=[1, 1],
-            row_counts=[2, 2],
+        batch = SamplingBatch.from_requests(
+            logits, [RequestState([0], 0, sp) for sp in params], drafts=[(2,), (2,)]
         )
-        assert tokens.tolist() == [2, 0, 2, 0]
+        assert batch.tokens.tolist() == [2, 0, 2, 0]
         assert logits.tolist() == [
             [-mx.inf, -mx.inf, 1],
             [5, 4, 1],

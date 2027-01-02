@@ -58,7 +58,7 @@ def _run_arm(case: str, enable_spec: bool, out_path: str, model: str):
 
     def verify(self, logits, decode_reqs, decode_segments):
         result = original_verify(self, logits, decode_reqs, decode_segments)
-        for seg, ids in zip(decode_segments, result, strict=True):
+        for seg, ids in zip(decode_segments, result.token_ids, strict=True):
             records.append(
                 (seg.req_id, seg.num_query_tokens, len(ids), seg.req_id in readmitted)
             )

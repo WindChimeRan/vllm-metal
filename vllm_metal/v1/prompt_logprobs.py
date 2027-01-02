@@ -12,8 +12,6 @@ from vllm.v1.outputs import LogprobsTensors
 from vllm_metal.tensor_bridge import mlx_to_torch
 from vllm_metal.v1.logprobs import token_scores
 
-_LOGITS_LOGPROBS_MODES = ("raw_logits", "processed_logits")
-
 
 @dataclass(frozen=True, slots=True)
 class PromptLogprobsWindow:
