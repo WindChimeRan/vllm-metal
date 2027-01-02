@@ -219,7 +219,6 @@ def test_compiled_draft_follows_storage_recreated_by_sleep(proposer):
 @pytest.mark.parametrize(
     "kind",
     [
-        "grammar",
         "zero_k",
         "context_limit",
         "output_budget",
@@ -233,9 +232,6 @@ def test_non_drafting_rows_still_commit_features(kind, proposer, draft_batches):
         temperature=0,
         max_tokens={"output_budget": 1, "last_output": 2}.get(kind, 16),
         stop_token_ids=[2] if kind == "stop_token" else None,
-        structured_outputs=StructuredOutputsParams(choice=["yes", "no"])
-        if kind == "grammar"
-        else None,
     )
     if kind == "eos":
         params.update_from_generation_config({}, eos_token_id=2)
@@ -699,7 +695,7 @@ def test_prefix_hit_reuses_committed_kv_without_writing_shared_blocks(
     if producer == "zero_k":
         ctx = replace(ctx, num_speculative_tokens=0)
     result = proposer.propose(ctx)
-    assert (result is not None) == (producer in ("greedy", "sampled"))
+    assert (result is not None) == (producer != "zero_k")
     shared = [
         np.array(stored[5])
         for caches in (

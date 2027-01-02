@@ -21,7 +21,6 @@ vllm serve mlx-community/Qwen3-4B-4bit \
     --speculative-config '{"method":"dflash","model":"z-lab/Qwen3-4B-DFlash-b16","num_speculative_tokens":3}'
 ```
 
-Requests with grammar constraints use ordinary target sampling.
 DFlash requires a single-device Qwen3 text target, matching FP16 or BF16
 target and draft activation precision, and a native cache block size (8, 16, or 32).
 LoRA, TurboQuant, and KV offloading fail explicitly. Remove

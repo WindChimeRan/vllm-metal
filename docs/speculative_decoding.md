@@ -26,6 +26,9 @@ ones. The target samples every drafted position and keeps the drafts it matches,
 so speculation does not change the output distribution beyond floating-point
 rounding. Higher temperatures accept fewer drafts.
 
+Structured outputs can use speculative decoding. The target enforces the
+grammar. Tight constraints can reduce acceptance and slow generation.
+
 Penalties and bad words see the generated tokens and the earlier drafts in
 the same window. Repetition penalties also cover the prompt. Output scores
 come from the target for each accepted token and the correction or bonus.
@@ -80,7 +83,6 @@ Other speculative methods and hybrid state families are rejected at startup.
 ## Qwen3.5 MTP
 
 Qwen MTP serves text only and supports prefix caching. Disable TurboQuant.
-Qwen MTP skips drafting for requests with structured output.
 
 If the target includes `mtp.*` weights, as in `Qwen/Qwen3.5-0.8B`, omit
 `model`. Otherwise, use the matching head. These recipes enable three draft

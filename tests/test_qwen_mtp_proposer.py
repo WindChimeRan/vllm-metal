@@ -147,7 +147,6 @@ def _request(
     min_tokens: int = 0,
     max_tokens: int = 16,
     generated_tokens: int = 1,
-    structured: bool = False,
     stop_token_ids: Sequence[int] = (),
 ) -> RequestState:
     return RequestState(
@@ -160,9 +159,6 @@ def _request(
             max_tokens=max_tokens,
             min_tokens=min_tokens,
             stop_token_ids=list(stop_token_ids) or None,
-            structured_outputs=(
-                StructuredOutputsParams(json={"type": "object"}) if structured else None
-            ),
         ),
     )
 
@@ -347,6 +343,7 @@ def test_mixed_decode_and_prefill_match_dense_with_different_caps() -> None:
     h1 = _hidden(8, seed=3)
 
     r0 = _request([*p0, 25], [0, 1])
+    r0.sampling_params.structured_outputs = StructuredOutputsParams(regex="a+")
     out0 = proposer.propose(
         _ctx(hidden=h0[:5], requests={"r0": r0}, prefill=[("r0", 0, p0, "final", 25)])
     )
@@ -382,14 +379,14 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     h_a = _hidden(len(tail_a) + 1, seed=6)
     h_b = _hidden(len(tail_b), seed=7)
 
-    # A grammar blocks drafting but the proposer still commits the KV.
-    r0 = _request([*shared, *tail_a, 50], [0, 1], structured=True)
+    r0 = _request([*shared, *tail_a, 50], [0, 1])
     assert (
         proposer.propose(
             _ctx(
                 hidden=mx.concatenate([h_shared, h_a[: len(tail_a)]], axis=0),
                 requests={"r0": r0},
                 prefill=[("r0", 0, [*shared, *tail_a], "final", 50)],
+                draft_caps={"r0": 0},
             )
         )
         is None
@@ -411,7 +408,6 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     assert _drafts_of(out)["r1"] == ref_b
     _assert_entries(storage, [0, 2], k_b, v_b)
 
-    r0.sampling_params.structured_outputs = None
     out_a = proposer.propose(
         _ctx(
             hidden=h_a[-1:],
@@ -462,39 +458,26 @@ def test_draft_controls_follow_the_remaining_request(controls, expected) -> None
 
 
 @pytest.mark.parametrize(
-    ("request_kwargs", "draft_caps", "num_blocks", "prompt_len", "expected"),
+    "max_tokens,num_blocks,prompt_len",
     [
-        ({"max_tokens": 3}, None, 2, BLOCK_SIZE, 1),
-        ({"structured": True}, None, 2, BLOCK_SIZE, 0),
-        ({}, {"r0": 0}, 2, BLOCK_SIZE, 0),
-        ({}, None, 1, BLOCK_SIZE, 1),
-        ({}, None, MAX_MODEL_LEN // BLOCK_SIZE, MAX_MODEL_LEN - 2, 1),
+        (3, 2, BLOCK_SIZE),
+        (16, 1, BLOCK_SIZE),
+        (16, MAX_MODEL_LEN // BLOCK_SIZE, MAX_MODEL_LEN - 2),
     ],
-    ids=["max_tokens", "structured", "zero_cap", "lookahead_writable", "model_limit"],
+    ids=["max_tokens", "lookahead_writable", "model_limit"],
 )
-def test_draft_length_bounds(
-    request_kwargs: dict,
-    draft_caps: dict[str, int] | None,
-    num_blocks: int,
-    prompt_len: int,
-    expected: int,
-) -> None:
+def test_draft_length_bounds(max_tokens: int, num_blocks: int, prompt_len: int) -> None:
     proposer, _, _ = _proposer()
     prompt = [2] * prompt_len
-    blocks = range(num_blocks)
-    req = _request([*prompt, 40], blocks, **request_kwargs)
+    req = _request([*prompt, 40], range(num_blocks), max_tokens=max_tokens)
     out = proposer.propose(
         _ctx(
             hidden=_hidden(len(prompt), seed=9),
             requests={"r0": req},
             prefill=[("r0", 0, prompt, "final", 40)],
-            draft_caps=draft_caps,
         )
     )
-    if expected == 0:
-        assert out is None
-    else:
-        assert len(_drafts_of(out)["r0"]) == expected
+    assert len(_drafts_of(out)["r0"]) == 1
 
 
 @pytest.mark.parametrize("field", ["hidden_size", "vocab_size"])

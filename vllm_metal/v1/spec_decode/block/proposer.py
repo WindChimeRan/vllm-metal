@@ -504,8 +504,6 @@ class BlockDraftProposer:
 
         candidates = []
         for req_id, state, limit in self.controller.draft_eligible_requests(ctx):
-            if state.sampling_params.structured_outputs is not None:
-                continue
             end = len(state.token_ids) - 1
             capacity = cache.max_model_len - end
             limit = min(limit, capacity - self.extra_slots)

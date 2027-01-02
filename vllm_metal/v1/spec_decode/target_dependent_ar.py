@@ -231,9 +231,7 @@ class TargetDependentARProposer:
         buffers = self._storage.buffers
 
         plans: list[_DraftPlan] = []
-        for req_id, state, limit in self._controller.draft_eligible_requests(ctx):
-            if state.sampling_params.structured_outputs is not None:
-                continue
+        for req_id, _, limit in self._controller.draft_eligible_requests(ctx):
             seed_row, position, blocks = seeds[req_id]
             # The first draft uses the seed row. Later drafts need writable KV.
             k = min(

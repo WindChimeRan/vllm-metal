@@ -76,9 +76,6 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
         tokenizer.encode("Describe why plants grow. " * 20)[:61],
         tokenizer.encode("Explain how a computer works. " * 20)[:33],
     ]
-    # Preserve the original boundary/pressure budgets. The extra 33-token
-    # prompt supplies the 16-token scored request below; longer continuations can
-    # hit the existing BF16 target batch-shape near ties (also on upstream).
     budgets = [32, 32, 32, 48, 48, 16]
     sampling = SamplingParams(temperature=0, max_tokens=48, ignore_eos=True)
     eos_prompt = tokenizer.apply_chat_template(
@@ -250,21 +247,17 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
         assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == free
         print(f"{mode} lifecycle:", stats, flush=True)
         drafted = stats["drafted"]
-        constrained = (
-            llm.generate(
-                ["Answer yes or no: is water wet?"],
-                SamplingParams(
-                    temperature=0,
-                    max_tokens=8,
-                    structured_outputs=StructuredOutputsParams(choice=["yes", "no"]),
-                ),
-                use_tqdm=False,
-            )[0]
-            .outputs[0]
-            .text
+        answer = '{"status":"ok"}'
+        constrained = generate(
+            prompts[0],
+            SamplingParams(
+                temperature=0,
+                max_tokens=32,
+                structured_outputs=StructuredOutputsParams(choice=[answer]),
+            ),
         )
-        assert constrained in ("yes", "no")
-        assert stats["drafted"] == drafted
+        assert tokenizer.decode(constrained, skip_special_tokens=True) == answer
+        assert stats["drafted"] > drafted
 
         # Finishing inside a speculative block must not leak extra tokens or
         # leave pages unavailable for the next request.
