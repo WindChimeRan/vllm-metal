@@ -426,11 +426,14 @@ def test_prefix_cache_hit_and_late_eligibility_use_committed_kv() -> None:
     _assert_entries(storage, [0, 1], k_a, v_a)
 
 
-def test_draft_stop_mask_tracks_remaining_rows_until_the_minimum() -> None:
+@pytest.mark.parametrize("controls,expected", [(False, [7, 7, 5]), (True, [7, 9, 8])])
+def test_draft_controls_follow_the_remaining_request(controls, expected) -> None:
     drafter = _drafter()
     preferred = mx.zeros((VOCAB_SIZE,))
     preferred[5] = 10.0
     preferred[7] = 5.0
+    preferred[8] = 4.0
+    preferred[9] = 3.5
     object.__setattr__(
         drafter,
         "_lm_head_fn",
@@ -442,6 +445,10 @@ def test_draft_stop_mask_tracks_remaining_rows_until_the_minimum() -> None:
     state = _request(
         prompt, [0, 1], min_tokens=3, generated_tokens=0, stop_token_ids=(5,)
     )
+    if controls:
+        state.sampling_params.frequency_penalty = 2
+        # The first ban crosses the committed boundary. The last sees two drafts.
+        state.sampling_params._bad_words_token_ids = [[17, 7, 8], [6, 8], [7, 9, 5]]
     out = proposer.propose(
         _ctx(
             hidden=_hidden(2, seed=7),
@@ -451,7 +458,7 @@ def test_draft_stop_mask_tracks_remaining_rows_until_the_minimum() -> None:
         )
     )
 
-    assert _drafts_of(out) == {"short": [5], "r0": [7, 7, 5]}
+    assert _drafts_of(out) == {"short": [5], "r0": expected}
 
 
 @pytest.mark.parametrize(

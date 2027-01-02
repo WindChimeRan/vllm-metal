@@ -3,11 +3,10 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import numpy as np
@@ -83,15 +82,10 @@ _Drafts = Sequence[tuple[int, ...]]
 
 
 def _apply_token_controls(
-    logits: mx.array,
-    params: Sequence[SamplingParams],
-    requests: Sequence[RequestState],
-    drafts: _Drafts | None,
+    logits: mx.array, params: Sequence[SamplingParams]
 ) -> mx.array:
     allowed_rows: list[int] = []
     allowed_ids: list[int] = []
-    blocked_rows: list[int] = []
-    blocked_ids: list[int] = []
     bias_rows: list[int] = []
     bias_ids: list[int] = []
     biases: list[float] = []
@@ -103,32 +97,12 @@ def _apply_token_controls(
             bias_rows.extend([row] * len(sp.logit_bias))
             bias_ids.extend(sp.logit_bias)
             biases.extend(sp.logit_bias.values())
-    first = 0
-    for i, req in enumerate(requests):
-        draft = () if drafts is None else drafts[i]
-        words = req.sampling_params.bad_words_token_ids
-        if words:
-            # Only this suffix can start a word that ends inside the window.
-            keep = max(map(len, words)) - 1
-            tail = req.token_ids[max(req.prompt_len, len(req.token_ids) - keep) :]
-            for offset in range(len(draft) + 1):
-                if offset:
-                    tail.append(draft[offset - 1])
-                for word in words:
-                    n = len(word) - 1
-                    if not n or tail[-n:] == word[:-1]:
-                        blocked_rows.append(first + offset)
-                        blocked_ids.append(word[-1])
-        first += len(draft) + 1
-    if allowed_ids or blocked_ids:
+    if allowed_ids:
         blocked = mx.broadcast_to(
             mx.array([bool(sp.allowed_token_ids) for sp in params])[:, None],
             logits.shape,
         )
-        if allowed_ids:
-            blocked[mx.array(allowed_rows), mx.array(allowed_ids)] = False
-        if blocked_ids:
-            blocked[mx.array(blocked_rows), mx.array(blocked_ids)] = True
+        blocked[mx.array(allowed_rows), mx.array(allowed_ids)] = False
         logits = mx.where(blocked, -mx.inf, logits)
     if biases:
         logits = (
@@ -137,6 +111,47 @@ def _apply_token_controls(
             .add(mx.array(biases, dtype=mx.float32))
         )
     return logits
+
+
+def _apply_bad_words(
+    logits: mx.array,
+    requests: Sequence[RequestState],
+    drafts: _Drafts | None,
+    prefix: mx.array | None,
+) -> mx.array:
+    rows, ids, patterns = [], [], []
+    width = 0 if prefix is None else prefix.shape[1]
+    first = 0
+    for i, req in enumerate(requests):
+        draft = () if drafts is None else drafts[i]
+        words = req.sampling_params.bad_words_token_ids
+        if words:
+            keep = max(map(len, words)) - 1
+            tail = req.token_ids[max(req.prompt_len, len(req.token_ids) - keep) :]
+            for offset in range(len(draft) + 1):
+                if offset:
+                    tail.append(draft[offset - 1])
+                for word in words:
+                    # Check the known suffix here and the tentative proposal on device.
+                    n = max(0, len(word) - 1 - width)
+                    if n and tail[-n:] != word[:n]:
+                        continue
+                    rows.append(first + offset)
+                    ids.append(word[-1])
+                    if width:
+                        pattern = word[n:-1]
+                        patterns.append([-1] * (width - len(pattern)) + pattern)
+        first += len(draft) + 1
+    if not rows:
+        return logits
+    indices = mx.array(rows)
+    if prefix is None:
+        return logits.at[indices, mx.array(ids)].minimum(-mx.inf)
+    required = mx.array(patterns)
+    matches = mx.all((required < 0) | (required == prefix[indices]), axis=1)
+    # Several words can end on the same token. Any match blocks it.
+    limits = mx.where(matches, -mx.inf, mx.inf).astype(logits.dtype)
+    return logits.at[indices, mx.array(ids)].minimum(limits)
 
 
 def _penalty_history(req: RequestState, vocab: int) -> mx.array:
@@ -158,7 +173,10 @@ def _penalty_history(req: RequestState, vocab: int) -> mx.array:
 
 
 def _apply_penalties(
-    logits: mx.array, requests: Sequence[RequestState], drafts: _Drafts | None
+    logits: mx.array,
+    requests: Sequence[RequestState],
+    drafts: _Drafts | None,
+    prefix: mx.array | None = None,
 ) -> mx.array:
     windows = []
     for i, req in enumerate(requests):
@@ -175,7 +193,40 @@ def _apply_penalties(
                 () if drafts is None else drafts[i],
             )
         )
-    return get_ops().sampling_penalties(logits, windows)
+    return get_ops().sampling_penalties(logits, windows, prefix)
+
+
+def draft_processor(
+    requests: Sequence[RequestState],
+    columns: Sequence[mx.array] = (),
+    active: Sequence[int] | None = None,
+) -> LogitsProcessorFn | None:
+    """Apply history-dependent controls without reading drafts back to the CPU."""
+    states = requests if active is None else [requests[i] for i in active]
+    stop = min_tokens_mask(
+        (r.sampling_params, r.generated_tokens + len(columns)) for r in states
+    )
+    penalize = any(_uses_penalties(r.sampling_params) for r in states)
+    block = any(r.sampling_params.bad_words_token_ids for r in states)
+    if not (penalize or block):
+        return stop
+
+    prefix = None
+    if columns:
+        prefix = mx.stack(columns, axis=1).astype(mx.int32)
+        if active is not None and len(active) < len(requests):
+            prefix = prefix[mx.array(active)]
+
+    def apply(logits: mx.array) -> mx.array:
+        if stop is not None:
+            logits = stop(logits)
+        if penalize:
+            logits = _apply_penalties(logits, states, None, prefix)
+        if block:
+            logits = _apply_bad_words(logits, states, None, prefix)
+        return logits
+
+    return apply
 
 
 @dataclass(frozen=True)
@@ -191,7 +242,7 @@ class SamplingBatch:
         logits_2d: mx.array,
         requests: Sequence[RequestState],
         *,
-        next_native_rng_key: Callable[[], mx.array] | None = None,
+        raw_logits: mx.array | None = None,
         logprobs_mode: str = "raw_logprobs",
         drafts: _Drafts | None = None,
     ) -> SamplingBatch:
@@ -211,12 +262,10 @@ class SamplingBatch:
 
         score = any(sp.num_logprobs is not None for sp in params)
         raw = score and logprobs_mode in ("raw_logprobs", "raw_logits")
+        source = logits_2d if raw_logits is None else raw_logits
         logits = logits_2d
-        if any(
-            sp.logit_bias or sp.allowed_token_ids or sp.bad_words_token_ids
-            for sp in params
-        ):
-            logits = _apply_token_controls(logits, rows, requests, drafts)
+        if any(sp.logit_bias or sp.allowed_token_ids for sp in params):
+            logits = _apply_token_controls(logits, rows)
         if any(sp.min_tokens for sp in params):
             mask = min_tokens_mask(
                 (
@@ -227,36 +276,29 @@ class SamplingBatch:
             )
             if mask is not None:
                 # Only the stop kernel aliases its input.
-                logits = mask(logits + 0 if raw and logits is logits_2d else logits)
+                logits = mask(logits + 0 if raw and logits is source else logits)
         if any(_uses_penalties(sp) for sp in params):
             logits = _apply_penalties(logits, requests, drafts)
+        if any(sp.bad_words_token_ids for sp in params):
+            logits = _apply_bad_words(logits, requests, drafts, None)
 
         if all(sp.temperature < GREEDY_TEMPERATURE_EPS for sp in params):
             tokens = mx.argmax(logits, axis=-1)
         else:
-            row_keys = None
-            if any(sp.seed is not None for sp in params):
-                # Preemption can reset generated_tokens while retaining the output.
-                row_keys = [
-                    None
-                    if req.sampling_params.seed is None
-                    else native_sampling_key(
-                        req.sampling_params.seed,
-                        len(req.token_ids) - req.prompt_len + offset,
-                    )
-                    for i, req in enumerate(requests)
-                    for offset in range(1 if widths is None else widths[i])
-                ]
-            key = None
-            if any(
-                sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
-                for sp in params
-            ):
-                if next_native_rng_key is None:
-                    raise ValueError("Unseeded random sampling requires an engine key")
-                key = next_native_rng_key()
+            seeds = []
+            positions: list[int] = []
+            for i, req in enumerate(requests):
+                width = 1 if widths is None else widths[i]
+                # The last input row predicts the first draw, including on resume.
+                start = len(req.token_ids) - 1
+                seeds.extend([req.sampling_seed] * width)
+                positions.extend(range(start, start + width))
             tokens, logits = cls._random_draw(
-                logits, rows, key, row_keys=row_keys, processed_scores=score and not raw
+                logits,
+                rows,
+                mx.array(seeds, dtype=mx.int64),
+                mx.array(positions, dtype=mx.int64),
+                processed_scores=score and not raw,
             )
 
         if not score:
@@ -270,7 +312,7 @@ class SamplingBatch:
             default=0,
         )
         scores = token_scores(
-            logits_2d if raw else logits,
+            source if raw else logits,
             tokens,
             k,
             logprobs_mode,
@@ -355,12 +397,11 @@ class SamplingBatch:
         cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
-        key: mx.array | None,
+        seeds: mx.array,
+        positions: mx.array,
         *,
-        row_keys: Sequence[mx.array | None] | None,
         processed_scores: bool,
     ) -> tuple[mx.array, mx.array]:
-        """Seeded rows use their own key. Other random rows share the batch key."""
         vocab_size = logits_2d.shape[1]
         temperatures: list[float] = []
         top_k: list[int] = []
@@ -379,13 +420,6 @@ class SamplingBatch:
                 top_k.append(sp.top_k if 0 < sp.top_k < vocab_size else 0)
                 top_p.append(sp.top_p)
                 min_p.append(sp.min_p)
-        fallback_key = key if key is not None else mx.zeros((2,), dtype=mx.uint32)
-        row_keys = row_keys if row_keys is not None else [None] * len(temperatures)
-        keys = mx.stack([k if k is not None else fallback_key for k in row_keys])
-        seeds = keys.view(mx.int64).reshape(-1)
-        positions = mx.array(
-            [0 if k is not None else i for i, k in enumerate(row_keys)], dtype=mx.int64
-        )
         needs_min_p = any(m > 0.0 for m in min_p)
         needs_filter = any(0 < k or p != 1.0 for k, p in zip(top_k, top_p, strict=True))
         if needs_filter:
@@ -416,28 +450,17 @@ class SamplingBatch:
         return tokens, values
 
 
-def native_sampling_key(
-    seed: int, step: int, *, domain: Literal["seed", "engine"] = "seed"
-) -> mx.array:
-    """Index request seeds by output position and engine seeds by sampling step."""
-    digest = hashlib.blake2b(
-        f"vllm-metal-{domain}:{int(seed)}:{int(step)}".encode(),
-        digest_size=8,
-    ).digest()
-    return mx.random.key(int.from_bytes(digest, "little"))
-
-
 def sample_from_logits(
     logits_2d: mx.array,
     requests: Sequence[RequestState],
     *,
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    raw_logits: mx.array | None = None,
     logprobs_mode: str = "raw_logprobs",
 ) -> _SamplingResult:
     return SamplingBatch.from_requests(
         logits_2d,
         requests,
-        next_native_rng_key=next_native_rng_key,
+        raw_logits=raw_logits,
         logprobs_mode=logprobs_mode,
     ).resolve()
 
@@ -447,7 +470,7 @@ def sample_decode_tokens(
     decode_reqs: list[tuple[str, RequestState]],
     *,
     logprobs_mode: str = "raw_logprobs",
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    raw_logits: mx.array | None = None,
 ) -> _SamplingResult:
     """Sample the one-row decode prefix of a packed step without drafts."""
     if not decode_reqs:
@@ -457,7 +480,9 @@ def sample_decode_tokens(
         logits[0, : len(decode_reqs), :],
         [state for _, state in decode_reqs],
         logprobs_mode=logprobs_mode,
-        next_native_rng_key=next_native_rng_key,
+        raw_logits=raw_logits[0, : len(decode_reqs)]
+        if raw_logits is not None
+        else None,
     )
 
 
@@ -468,7 +493,7 @@ def sample_prefill_tokens(
     num_decode: int,
     *,
     logprobs_mode: str = "raw_logprobs",
-    next_native_rng_key: Callable[[], mx.array] | None = None,
+    raw_logits: mx.array | None = None,
 ) -> _SamplingResult:
     """Sample completed prefills, leaving intermediate chunks (None) untouched."""
     final_indices = []
@@ -480,14 +505,12 @@ def sample_prefill_tokens(
     if not final_reqs:
         return _SamplingResult([0] * len(prefill_states))
 
-    last_logits = mx.stack(
-        [logits[0, cu_seqlens[num_decode + j + 1] - 1, :] for j in final_indices]
-    )
+    indices = [cu_seqlens[num_decode + j + 1] - 1 for j in final_indices]
     result = sample_from_logits(
-        last_logits,
+        logits[0, indices],
         final_reqs,
         logprobs_mode=logprobs_mode,
-        next_native_rng_key=next_native_rng_key,
+        raw_logits=raw_logits[0, indices] if raw_logits is not None else None,
     )
     if len(final_reqs) == len(prefill_states):
         return result

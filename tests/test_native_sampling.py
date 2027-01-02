@@ -10,24 +10,21 @@ import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
-from tests.stub_runner import make_stub_runner
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.model_runner import RequestState
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
-    native_sampling_key,
 )
 
 VOCAB_SIZE = 512
 BATCH_SIZE = 4
 
 
-def _draw(logits: mx.array, params: list[SamplingParams], key: mx.array) -> mx.array:
-    return SamplingBatch.from_requests(
-        logits,
-        [RequestState([], 0, sp) for sp in params],
-        next_native_rng_key=lambda: key,
-    ).tokens
+def _draw(logits: mx.array, params: list[SamplingParams], seed: int) -> mx.array:
+    requests = [
+        RequestState([0], 1, sp, sampling_seed=seed + i) for i, sp in enumerate(params)
+    ]
+    return SamplingBatch.from_requests(logits, requests).tokens
 
 
 def _reference_filtered_logits(
@@ -415,14 +412,13 @@ class TestTopKTopPMaskParity:
             _random_params(temperature=0.0),
             _random_params(temperature=0.8, top_k=top_k, top_p=top_p, min_p=min_p),
         ]
-        key = mx.random.key(99)
         reference = _reference_filtered_logits(
             logits, [0.0, 0.8], [0, top_k], [1.0, top_p], [0.0, min_p]
         )
         expected = get_ops().gumbel_sample(
             mx.array(reference.tolist()),
-            mx.repeat(key.view(mx.int64), 2),
-            mx.arange(2, dtype=mx.int64),
+            mx.array([99, 100], dtype=mx.int64),
+            mx.zeros(2, dtype=mx.int64),
             mx.array([0.0, 1.0]),
         )
 
@@ -432,7 +428,7 @@ class TestTopKTopPMaskParity:
             Mock(side_effect=AssertionError("Unexpected vocabulary sort")),
         )
 
-        actual = _draw(logits, params, key)
+        actual = _draw(logits, params, 99)
         assert actual.tolist() == expected.tolist()
 
 
@@ -448,7 +444,7 @@ class TestMlxRandomTokens:
 
         drawn = set()
         for seed in range(50):
-            tokens = _draw(logits, params, mx.random.key(seed))
+            tokens = _draw(logits, params, seed)
             mx.eval(tokens)
             drawn.add(int(tokens.tolist()[0]))
 
@@ -468,10 +464,8 @@ class TestMlxRandomTokens:
         ]
 
         greedy_row, narrow_row, wide_row = set(), set(), set()
-        key = mx.random.key(1)
-        for _ in range(200):
-            key, subkey = mx.random.split(key)
-            tokens = _draw(logits, params, subkey)
+        for seed in range(200):
+            tokens = _draw(logits, params, seed)
             mx.eval(tokens)
             g, n, w = tokens.tolist()
             greedy_row.add(g)
@@ -490,10 +484,8 @@ class TestMlxRandomTokens:
         params = [_random_params(top_k=candidate_count)] * BATCH_SIZE
 
         sampled = []
-        key = mx.random.key(0)
-        for _ in range(200):
-            key, subkey = mx.random.split(key)
-            tokens = _draw(logits, params, subkey)
+        for seed in range(200):
+            tokens = _draw(logits, params, seed)
             mx.eval(tokens)
             sampled.extend(tokens.tolist())
 
@@ -505,25 +497,12 @@ class TestMlxRandomTokens:
         """vLLM accepts any positive top_k; one past the vocabulary disables it."""
         logits = mx.random.normal((BATCH_SIZE, VOCAB_SIZE), key=mx.random.key(5))
         mx.eval(logits)
-        key = mx.random.key(13)
 
-        huge = _draw(logits, [_random_params(top_k=top_k)] * BATCH_SIZE, key)
-        disabled = _draw(logits, [_random_params(top_k=0)] * BATCH_SIZE, key)
+        huge = _draw(logits, [_random_params(top_k=top_k)] * BATCH_SIZE, 13)
+        disabled = _draw(logits, [_random_params(top_k=0)] * BATCH_SIZE, 13)
         mx.eval(huge, disabled)
 
         assert huge.tolist() == disabled.tolist()
-
-    def test_same_key_is_deterministic(self) -> None:
-        logits = mx.random.normal((BATCH_SIZE, VOCAB_SIZE), key=mx.random.key(3))
-        mx.eval(logits)
-        params = [_random_params()] * BATCH_SIZE
-        key = mx.random.key(11)
-
-        first = _draw(logits, params, key)
-        second = _draw(logits, params, key)
-        mx.eval(first, second)
-
-        assert first.tolist() == second.tolist()
 
     def test_per_row_temperatures_shape_distinct_distributions(self) -> None:
         """Row temperatures are per-row facts: a near-zero-temperature row
@@ -536,10 +515,8 @@ class TestMlxRandomTokens:
         ]
 
         cold_row, hot_row = set(), set()
-        key = mx.random.key(7)
-        for _ in range(100):
-            key, subkey = mx.random.split(key)
-            tokens = _draw(logits, params, subkey)
+        for seed in range(100):
+            tokens = _draw(logits, params, seed)
             mx.eval(tokens)
             cold_row.add(tokens.tolist()[0])
             hot_row.add(tokens.tolist()[1])
@@ -554,150 +531,47 @@ class TestMlxRandomTokens:
         params = [_random_params(temperature=1.0, top_k=0, top_p=1.0)] * 64
 
         counts = [0, 0, 0]
-        key = mx.random.key(5)
-        draws = 0
-        for _ in range(400):
-            key, subkey = mx.random.split(key)
-            tokens = _draw(logits, params, subkey)
+        for seed in range(400):
+            tokens = _draw(logits, params, seed * len(params))
             mx.eval(tokens)
             for token in tokens.tolist():
                 counts[token] += 1
-                draws += 1
 
         for index, expected in enumerate(probs):
-            assert abs(counts[index] / draws - expected) < 0.02
-
-
-class TestNativeSamplingKey:
-    @pytest.mark.parametrize(
-        ("seed", "step", "legacy_key_seed"),
-        [
-            (0, 0, 0xCFD8C22A91380BA0),
-            (7, 3, 0x3D1DD505FE98FC2C),
-            (-7, 3, 0xA9DE8C3DA842F403),
-        ],
-    )
-    def test_engine_keys_are_separate_from_legacy_request_keys(
-        self, seed: int, step: int, legacy_key_seed: int
-    ) -> None:
-        """Preserve #1233's request keys without sharing the engine stream."""
-        request_key = native_sampling_key(seed, step)
-        engine_key = native_sampling_key(seed, step, domain="engine")
-        legacy_key = mx.random.key(legacy_key_seed)
-        mx.eval(request_key, engine_key, legacy_key)
-        assert request_key.tolist() == legacy_key.tolist()
-        assert engine_key.tolist() != request_key.tolist()
-
-    @pytest.mark.parametrize("seed", [0, 42, -7])
-    def test_engine_seed_and_step_reproduce_keys_and_tokens(self, seed: int) -> None:
-        runner = make_stub_runner(_native_sampling_step=11)
-        runner.model_config.seed = seed
-        key = runner._next_native_sample_key()
-        same_key = native_sampling_key(seed, 11, domain="engine")
-        next_key = runner._next_native_sample_key()
-        logits = mx.zeros((8, VOCAB_SIZE))
-        params = [_random_params(temperature=0.8, top_k=0, top_p=1.0)] * 8
-        tokens = [_draw(logits, params, k) for k in (key, same_key, next_key)]
-        mx.eval(key, same_key, next_key, *tokens)
-        assert key.tolist() == same_key.tolist()
-        assert key.tolist() != next_key.tolist()
-        assert tokens[0].tolist() == tokens[1].tolist()
-        assert tokens[0].tolist() != tokens[2].tolist()
-
-    @pytest.mark.parametrize("seeds", [(0, 42), (0, 0), (42, 42)])
-    def test_runner_keys_respect_engine_seed(self, seeds: tuple[int, int]) -> None:
-        keys = []
-        for seed in seeds:
-            runner = make_stub_runner(_native_sampling_step=11)
-            runner.model_config.seed = seed
-            keys.append(runner._next_native_sample_key())
-        mx.eval(*keys)
-        assert (keys[0].tolist() == keys[1].tolist()) == (seeds[0] == seeds[1])
+            assert abs(counts[index] / sum(counts) - expected) < 0.02
 
 
 class TestSeededNativeSampling:
-    """Seeded requests draw from a seed-derived per-request MLX key."""
-
     @staticmethod
     def _sample(
         logits: mx.array,
         params: list[SamplingParams],
         output_lengths: list[int],
-        engine_seed: int = 0,
     ) -> list[int]:
-        key = mx.random.key(engine_seed)
         requests = [
-            RequestState([0] * n, 0, sp)
+            RequestState([0] * (n + 1), 1, sp)
             for sp, n in zip(params, output_lengths, strict=True)
         ]
-        return (
-            SamplingBatch.from_requests(
-                logits, requests, next_native_rng_key=lambda: key
-            )
-            .resolve()
-            .token_ids
-        )
-
-    @pytest.mark.parametrize(
-        ("params", "steps_per_call"),
-        [
-            ([_random_params(seed=1), _random_params(seed=2)], 0),
-            ([_random_params(seed=1), _random_params(temperature=0.0)], 0),
-            ([_random_params(seed=1), _random_params()], 1),
-        ],
-        ids=["all-seeded", "seeded-plus-greedy", "seeded-plus-unseeded"],
-    )
-    def test_engine_counter_advances_only_for_unseeded_random_rows(
-        self, params: list[SamplingParams], steps_per_call: int
-    ) -> None:
-        logits = mx.random.normal((len(params), VOCAB_SIZE), key=mx.random.key(3))
-        runner = make_stub_runner()
-        steps = 4
-        requests = [RequestState([], 0, sp) for sp in params]
-        for _ in range(steps):
-            SamplingBatch.from_requests(
-                logits, requests, next_native_rng_key=runner._next_native_sample_key
-            ).resolve()
-        assert runner._native_sampling_step == steps_per_call * steps
-
-    def test_row_key_is_pure_and_position_dependent(self) -> None:
-        a = native_sampling_key(7, 3)
-        b = native_sampling_key(7, 3)
-        mx.eval(a, b)
-        assert a.tolist() == b.tolist()
-        others = [
-            native_sampling_key(7, 4),
-            native_sampling_key(8, 3),
-            native_sampling_key(-7, 3),
-        ]
-        mx.eval(*others)
-        assert all(o.tolist() != a.tolist() for o in others)
+        return SamplingBatch.from_requests(logits, requests).resolve().token_ids
 
     def test_seeded_draws_depend_on_prepared_logits_and_position(self) -> None:
         logits = mx.random.normal((1, VOCAB_SIZE), key=mx.random.key(5))
         logits[:, 8:] = -mx.inf
 
-        def stream(engine_seed, grammar):
+        def stream(seed, grammar=None):
             params = _random_params(
-                temperature=1.5, top_k=0, top_p=1.0, seed=42, structured_outputs=grammar
+                temperature=1.5,
+                top_k=0,
+                top_p=1.0,
+                seed=seed,
+                structured_outputs=grammar,
             )
-            return [
-                self._sample(logits, [params], [n], engine_seed=engine_seed)[0]
-                for n in range(32)
-            ]
+            return [self._sample(logits, [params], [n])[0] for n in range(32)]
 
-        plain = stream(0, None)
+        plain = stream(42)
         assert len(set(plain)) > 1
-        assert stream(1, StructuredOutputsParams(regex="[0-9]+")) == plain
-
-    def test_different_seeds_differ(self) -> None:
-        logits = mx.random.normal((1, VOCAB_SIZE), key=mx.random.key(5))
-
-        def stream(seed: int) -> list[int]:
-            params = [_random_params(temperature=1.5, top_k=0, top_p=1.0, seed=seed)]
-            return [self._sample(logits, params, [n])[0] for n in range(32)]
-
-        assert stream(1) != stream(2)
+        assert stream(43) != plain
+        assert stream(42, StructuredOutputsParams(regex="[0-9]+")) == plain
 
     def test_seeded_row_independent_of_batch_neighbors(self) -> None:
         logits = mx.random.normal((4, VOCAB_SIZE), key=mx.random.key(9))
@@ -710,10 +584,9 @@ class TestSeededNativeSampling:
             seeded,
             _random_params(temperature=1.0, seed=999),
         ]
-        for engine_seed in range(4):
-            mixed = self._sample(logits, neighbors, [0, 3, 5, 1], engine_seed)
-            assert mixed[2] == alone
-            assert mixed[0] == int(mx.argmax(logits[0]).item())
+        mixed = self._sample(logits, neighbors, [0, 3, 5, 1])
+        assert mixed[2] == alone
+        assert mixed[0] == int(mx.argmax(logits[0]).item())
 
     def test_seeded_draws_respect_candidate_set(self) -> None:
         logits = mx.random.normal((1, VOCAB_SIZE), key=mx.random.key(13))
@@ -723,17 +596,14 @@ class TestSeededNativeSampling:
         drawn = {self._sample(logits, params, [n])[0] for n in range(64)}
         assert drawn <= top and len(drawn) > 1
 
-    def test_unseeded_rows_unchanged_by_seeded_neighbor(self) -> None:
-        """Unseeded rows keep the shared batched draw, bitwise."""
-        logits = mx.random.normal((3, VOCAB_SIZE), key=mx.random.key(17))
-        mx.eval(logits)
-        plain = [_random_params(temperature=1.0, top_k=0, top_p=1.0)] * 3
-        with_seed = [plain[0], _random_params(seed=5), plain[2]]
-        key = mx.random.key(77)
-        base = _draw(logits, plain, key)
-        mixed = _draw(logits, with_seed, key)
-        mx.eval(base, mixed)
-        assert [base.tolist()[i] for i in (0, 2)] == [mixed.tolist()[i] for i in (0, 2)]
+    def test_unseeded_requests_keep_their_draw_after_reordering(self) -> None:
+        params = SamplingParams(temperature=1.0)
+        requests = [RequestState([1], 1, params) for _ in range(8)]
+        logits = mx.zeros((len(requests), VOCAB_SIZE))
+        first = SamplingBatch.from_requests(logits, requests).resolve().token_ids
+        second = SamplingBatch.from_requests(logits, requests[::-1]).resolve().token_ids
+        assert len(set(first)) > 1
+        assert first == second[::-1]
 
 
 def _sampling_golden_cases():
@@ -764,6 +634,13 @@ def test_mlx_sampler_matches_upstream_with_padding_and_reordering():
 
     for logits, seeds, positions, temperatures, expected in _sampling_golden_cases():
         values = mx.array(logits.numpy())
+        # A resumed request includes earlier outputs in its absolute position.
+        params = SamplingParams(seed=seeds[2], temperature=temperatures[2])
+        state = RequestState([0] * (positions[2] + 1), 12, params)
+        assert (
+            SamplingBatch.from_requests(values[2:3], [state]).tokens.item()
+            == expected[2]
+        )
         order = mx.argsort(values, axis=-1)[:, ::-1]
         values = mx.pad(
             mx.take_along_axis(values, order, axis=-1),

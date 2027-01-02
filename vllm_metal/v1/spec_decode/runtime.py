@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
@@ -65,18 +65,10 @@ class PagedDecodeSegment:
 
 class VerifiedDecode(NamedTuple):
     token_ids: list[list[int]]
-    logprobs: LogprobsLists | None
+    logprobs: list[LogprobsLists] | None
 
 
 class SpeculativeDecodeController:
-    def __init__(
-        self,
-        next_native_rng_key: Callable[[], mx.array] | None = None,
-        logprobs_mode: str = "raw_logprobs",
-    ) -> None:
-        self._next_native_rng_key = next_native_rng_key
-        self._logprobs_mode = logprobs_mode
-
     @staticmethod
     def active_spec_decode_tokens(
         scheduler_output: SchedulerOutput,
@@ -201,6 +193,9 @@ class SpeculativeDecodeController:
         logits: mx.array,
         decode_reqs: Sequence[tuple[str, RequestState]],
         decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        raw_logits: mx.array | None = None,
+        logprobs_mode: str = "raw_logprobs",
     ) -> VerifiedDecode:
         """Sample the packed decode prefix, including one row per undrafted request."""
         end = 0
@@ -215,10 +210,11 @@ class SpeculativeDecodeController:
             logits[0, :end],
             [state for _, state in decode_reqs],
             drafts=[segment.draft_token_ids for segment in decode_segments],
-            next_native_rng_key=self._next_native_rng_key,
-            logprobs_mode=self._logprobs_mode,
+            raw_logits=raw_logits[0, :end] if raw_logits is not None else None,
+            logprobs_mode=logprobs_mode,
         ).resolve()
         sampled = []
+        scores = []
         for segment in decode_segments:
             start = segment.start_row
             end = start + 1
@@ -227,13 +223,9 @@ class SpeculativeDecodeController:
                     break
                 end += 1
             sampled.append(result.token_ids[start:end])
-
-        scores = result.logprobs
-        if scores is not None:
-            scores = scores._replace(
-                cu_num_generated_tokens=[seg.start_row for seg in decode_segments]
-            )
-        return VerifiedDecode(sampled, scores)
+            if result.logprobs is not None:
+                scores.append(result.logprobs.slice_request(start, end - start))
+        return VerifiedDecode(sampled, scores or None)
 
     def draft_limit(
         self,

@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheSpec
 
 from vllm_metal.attention.context import clear_context, prepare_grouped
-from vllm_metal.v1.sampling_batch import LogitsProcessorFn, min_tokens_mask
+from vllm_metal.v1.sampling_batch import LogitsProcessorFn, draft_processor
 from vllm_metal.v1.spec_decode.proposer import (
     PendingDraftTokens,
     ProposeContext,
@@ -230,7 +230,6 @@ class TargetDependentARProposer:
         assert self._storage is not None
         buffers = self._storage.buffers
 
-        pending_stop = False
         plans: list[_DraftPlan] = []
         for req_id, state, limit in self._controller.draft_eligible_requests(ctx):
             if state.sampling_params.structured_outputs is not None:
@@ -243,9 +242,6 @@ class TargetDependentARProposer:
                 len(blocks) * self._block_size - position,
             )
             if k > 0:
-                pending_stop |= (
-                    state.generated_tokens < state.sampling_params.min_tokens
-                )
                 plans.append(_DraftPlan(req_id, seed_row, position, blocks, k))
         if not plans:
             mx.async_eval(*buffers)
@@ -255,29 +251,29 @@ class TargetDependentARProposer:
             draft_hidden, [plan.seed_row for plan in plans]
         )
 
-        def stop_mask(step: int, active: Sequence[int]) -> LogitsProcessorFn | None:
-            if not pending_stop:
-                return None
-            states = (ctx.request_states[plans[i].req_id] for i in active)
-            return min_tokens_mask(
-                (state.sampling_params, state.generated_tokens + step)
-                for state in states
-            )
-
+        requests = [ctx.request_states[p.req_id] for p in plans]
         tokens, step_hidden = self._adapter.sample_greedy(
-            seed_hidden, stop_mask(0, range(len(plans)))
+            seed_hidden, draft_processor(requests)
         )
 
         def advance(
-            tokens: mx.array, hidden: mx.array, step: int, active: Sequence[int]
+            tokens: mx.array,
+            hidden: mx.array,
+            columns: Sequence[mx.array],
+            active: Sequence[int],
         ) -> tuple[mx.array, mx.array]:
             hidden = self._forward(
                 tokens,
                 hidden,
-                [((plans[i].blocks,), plans[i].position + step, 1) for i in active],
+                [
+                    ((plans[i].blocks,), plans[i].position + len(columns), 1)
+                    for i in active
+                ],
                 [],
             )
-            return self._adapter.sample_greedy(hidden, stop_mask(step, active))
+            return self._adapter.sample_greedy(
+                hidden, draft_processor(requests, columns, active)
+            )
 
         limits = [plan.k for plan in plans]
         draft_matrix = draft_autoregressive(

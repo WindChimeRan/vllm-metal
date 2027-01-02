@@ -111,7 +111,6 @@ from vllm_metal.v1.prompt_logprobs import (
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
     mask_token_ids,
-    native_sampling_key,
     sample_decode_tokens,
     sample_prefill_tokens,
 )
@@ -191,6 +190,13 @@ class RequestState:
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
     penalty_history: tuple[int, mx.array] | None = None
+    sampling_seed: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.sampling_params.seed is not None:
+            self.sampling_seed = self.sampling_params.seed
+        elif self.sampling_seed is None:
+            self.sampling_seed = np.random.randint(-(1 << 63), 1 << 63)
 
 
 @dataclass
@@ -361,10 +367,7 @@ class _PagedForwardState(NamedTuple):
     mm_forward: bool = False
     pooling_hidden_states: mx.array | None = None
     target_aux_hidden_states: tuple[mx.array, ...] = ()
-    # Every prefill row is an intermediate chunk and no decode rows exist:
-    # the step samples nothing, regardless of whether the projection-free
-    # forward was available (skip-sampling is decoupled from skip-projection
-    # so unsupported models cannot advance seeded RNG on a discarded token).
+    # Intermediate-only prefill skips sampling even if the head ran.
     intermediate_only: bool = False
 
 
@@ -395,21 +398,23 @@ class MetalModelRunner:
 
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        if (
+            self.model_config.use_fp64_gumbel
+            and self.model_config.runner_type == "generate"
+        ):
+            raise NotImplementedError("--use-fp64-gumbel is not supported on MLX.")
         self._masked_token_ids = frozenset(self.model_config.masked_token_ids or ())
         self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
         self.metal_config = get_config()
-        self._native_sampling_step = 0
         self._model_adapter: ModelAdapter = DefaultModelAdapter(
             HubCache.from_config(vllm_config)
         )
         self._cache_policy = ModelCachePolicy(self, self._model_adapter)
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
-        self._spec_decode_controller = SpeculativeDecodeController(
-            self._next_native_sample_key, self.model_config.logprobs_mode
-        )
+        self._spec_decode_controller = SpeculativeDecodeController()
 
         self.model: Any = None
         self.model_args: dict[str, Any] = {}
@@ -1774,14 +1779,6 @@ class MetalModelRunner:
         )
         return self._decode_pipeline.evaluate_gate(step)
 
-    def _next_native_sample_key(self) -> mx.array:
-        """Advance once per unseeded random draw when building the graph."""
-        key = native_sampling_key(
-            self.model_config.seed, self._native_sampling_step, domain="engine"
-        )
-        self._native_sampling_step += 1
-        return key
-
     def _mask_sampling_logits(self, logits: mx.array) -> mx.array:
         """Set the ``--masked-token-ids`` columns to -inf for sampling."""
         if not self._masked_token_ids:
@@ -1847,10 +1844,6 @@ class MetalModelRunner:
             batch, prefill_reqs, logits, logits_cu_seqlens, num_decode_segments
         )
         if paged_state.intermediate_only:
-            # Intermediate-only prefill step: nothing to sample — outputs were
-            # pre-filled empty, and skipping the sample applies even when the
-            # full forward ran (unsupported adapter), so seeded RNG never
-            # advances on a discarded token.
             if decode_reqs or any(
                 entry.result_mode != "intermediate"
                 for entry in batch.paged_prefill_entries
@@ -1868,26 +1861,39 @@ class MetalModelRunner:
         # Sampling waits for the forward already submitted by _start_paged_forward.
         logits = self._mask_sampling_logits(logits)
 
-        # Mask before splitting rows for verification, decode and prefill.
+        mode = self.model_config.logprobs_mode
+        raw_logits = None
         if grammar_output is not None:
-            logits = self._structured_output_applier.apply_paged(
+            masked = self._structured_output_applier.apply_paged(
                 grammar_output, decode_segments, prefill_reqs, logits_cu_seqlens, logits
             )
+            if masked is not logits:
+                raw_logits, logits = logits, masked
 
-        mode = self.model_config.logprobs_mode
         if has_scheduled_drafts:
             decode_token_ids, decode_logprobs = self._spec_decode_controller.verify(
-                logits, decode_reqs, decode_segments
+                logits,
+                decode_reqs,
+                decode_segments,
+                logprobs_mode=mode,
+                raw_logits=raw_logits,
             )
         else:
             decode_result = sample_decode_tokens(
                 logits,
                 decode_reqs,
                 logprobs_mode=mode,
-                next_native_rng_key=self._next_native_sample_key,
+                raw_logits=raw_logits,
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
-            decode_logprobs = decode_result.logprobs
+            decode_logprobs = (
+                [
+                    decode_result.logprobs.slice_request(i, 1)
+                    for i in range(len(decode_reqs))
+                ]
+                if decode_result.logprobs is not None
+                else None
+            )
         prefill_result = sample_prefill_tokens(
             logits,
             [
@@ -1899,7 +1905,7 @@ class MetalModelRunner:
             logits_cu_seqlens,
             num_decode_segments,
             logprobs_mode=mode,
-            next_native_rng_key=self._next_native_sample_key,
+            raw_logits=raw_logits,
         )
 
         # ---- update decode state ----
@@ -1954,11 +1960,7 @@ class MetalModelRunner:
                 req_state.mrope_position_delta = mm_delta
 
         for i, (req_id, _) in enumerate(batch.paged_decode_reqs):
-            logprobs = (
-                decode_logprobs.slice_request(i, len(decode_token_ids[i]))
-                if decode_logprobs is not None
-                else None
-            )
+            logprobs = decode_logprobs[i] if decode_logprobs is not None else None
             batch.add_output(req_id, decode_token_ids[i], logprobs)
 
         # The step after an mm forward usually runs one too and would drop its
@@ -2577,11 +2579,13 @@ class MetalModelRunner:
             self._lora.add_adapter(new_req.lora_request)
 
         mrope_position_delta = None
+        sampling_seed = None
         if req_id in self._awaiting_readmission:
             # Preemption retains the old state for in-flight sampling. Only
             # readmission replaces its history with the scheduler's snapshot.
             preempted = self._request_states[req_id]
             mrope_position_delta = preempted.mrope_position_delta
+            sampling_seed = preempted.sampling_seed
             self._awaiting_readmission.remove(req_id)
             self._paged_request_seq_lens.pop(req_id, None)
             self._mm_bidi_states.pop(req_id, None)
@@ -2590,6 +2594,7 @@ class MetalModelRunner:
             token_ids=list(new_req.prefill_token_ids),
             prompt_len=new_req.prompt_len,
             sampling_params=sampling_params,
+            sampling_seed=sampling_seed,
             pooling_params=new_req.pooling_params,
             block_ids=self._copy_paged_block_ids(new_req.block_ids),
             lora_id=_lora_id_from_request_data(new_req),
@@ -3116,7 +3121,6 @@ class MetalModelRunner:
         sample = SamplingBatch.from_requests(
             self._mask_sampling_logits(logits[0, : len(decode_reqs), :]),
             [state for _, state in decode_reqs],
-            next_native_rng_key=self._next_native_sample_key,
             logprobs_mode=self.model_config.logprobs_mode,
         )
         mx.async_eval(sample.tokens, sample.scores)

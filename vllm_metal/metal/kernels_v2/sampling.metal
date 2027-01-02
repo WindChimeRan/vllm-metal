@@ -145,6 +145,7 @@ template [[host_name("mask_stops_float")]] kernel void mask_stops<float>(MASK_ST
     const device int* draft_ids [[buffer(4)]], \
     device float* output [[buffer(5)]], \
     constant uint& vocab [[buffer(6)]], \
+    constant uint& width [[buffer(7)]], \
     uint2 pos [[thread_position_in_grid]]
 
 template <typename T>
@@ -157,7 +158,8 @@ kernel void apply_penalties(PENALTY_ARGS(T)) {
     for (int row = window.x; row < window.y; ++row) {
         size_t index = size_t(row) * vocab + token;
         float value = float(logits[index]);
-        count += draft_ids[row] == int(token);
+        for (uint i = 0; i < width; ++i)
+            count += draft_ids[row * width + i] == int(token);
         if (request >= 0 && (state || count)) {
             float3 p = penalties[request];
             value = value > 0 ? value / p.x : value * p.x;

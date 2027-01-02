@@ -9,34 +9,30 @@ import mlx.core as mx
 from vllm.sampling_params import SamplingParams
 
 from vllm_metal.v1.model_runner import RequestState
-from vllm_metal.v1.sampling_batch import SamplingBatch, native_sampling_key
+from vllm_metal.v1.sampling_batch import SamplingBatch
 
 VOCAB_SIZE = 151936
 TEMPERATURE = 0.7
 TOP_K = 20
 TOP_P = 0.95
 MIN_P = 0.05
-SEED = 1
 WARMUP_ITERS = 5
 TIMED_ITERS = 50
 
 
 def _time_step(logits: mx.array, params: list[SamplingParams]) -> float:
-    requests = [RequestState([], 0, sp) for sp in params]
+    requests = [RequestState([0], 1, sp) for sp in params]
 
-    def step(i: int) -> None:
-        sample = SamplingBatch.from_requests(
-            logits,
-            requests,
-            next_native_rng_key=lambda: native_sampling_key(SEED, i, domain="engine"),
-        )
-        mx.eval(sample.tokens)
+    def step() -> None:
+        mx.eval(SamplingBatch.from_requests(logits, requests).tokens)
+        for req in requests:
+            req.token_ids.append(0)
 
-    for i in range(WARMUP_ITERS):
-        step(i)
+    for _ in range(WARMUP_ITERS):
+        step()
     started = time.perf_counter()
-    for i in range(WARMUP_ITERS, WARMUP_ITERS + TIMED_ITERS):
-        step(i)
+    for _ in range(TIMED_ITERS):
+        step()
     return (time.perf_counter() - started) / TIMED_ITERS * 1000
 
 

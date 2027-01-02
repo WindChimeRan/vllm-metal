@@ -176,8 +176,8 @@ def _serve(mode, baseline_path, draft_quantization=None, draft_checkpoint=None):
         proposer.propose = check_propose
         verify = runner._spec_decode_controller.verify
 
-        def record_verify(logits, requests, segments):
-            result = verify(logits, requests, segments)
+        def record_verify(logits, requests, segments, **kwargs):
+            result = verify(logits, requests, segments, **kwargs)
             states = dict(requests)
             for segment, tokens in zip(segments, result.token_ids, strict=True):
                 state = states[segment.req_id]

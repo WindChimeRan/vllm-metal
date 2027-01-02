@@ -71,6 +71,7 @@ from vllm_metal.hub import DEFAULT_HUB_CACHE, HubCache
 from vllm_metal.metal.constants import PA_WINDOW_MAX_HEAD_SIZE
 from vllm_metal.utils import get_model_download_path, resolve_mlx_lm_model_path
 from vllm_metal.v1.mlx_lm_paths import mlx_lm_compatible_model_path
+from vllm_metal.v1.sampling_batch import draft_processor
 from vllm_metal.v1.spec_decode.proposer import (
     NoOwnKVProposer,
     PendingDraftTokens,
@@ -98,7 +99,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 # Ingests at or below this size are submitted as expanded decode rows instead
-# of a prefill segment (see _ingest_and_draft_first). Keeps small steady-state
+# of a prefill segment (see _ingest_logits). Keeps small steady-state
 # ingests on decode and full-prompt catch-up on the tiled prefill kernel.
 _DECODE_INGEST_MAX_TOKENS = 16
 
@@ -394,9 +395,7 @@ class DraftModelProposer(NoOwnKVProposer):
         if not plans:
             return None
 
-        # Ingest every active row (see module docstring); predicts a first
-        # token per row, used below only for drafting rows.
-        first_tokens = self._ingest_and_draft_first(plans, self._offset_caches)
+        first_logits = self._ingest_logits(plans, self._offset_caches)
 
         # The draft cache now holds KV through committed_len for every
         # row that ingested this step, drafting or not.
@@ -407,20 +406,34 @@ class DraftModelProposer(NoOwnKVProposer):
         if not drafting_indices:
             return None
         if len(drafting_indices) != len(plans):
-            first_tokens = mx.take(
-                first_tokens, mx.array(drafting_indices, dtype=mx.int32), axis=0
+            first_logits = mx.take(
+                first_logits, mx.array(drafting_indices, dtype=mx.int32), axis=0
             )
             plans = [plans[i] for i in drafting_indices]
 
+        requests = [ctx.request_states[p.req_id] for p in plans]
+
+        def draw(
+            logits: mx.array,
+            columns: Sequence[mx.array] = (),
+            active: Sequence[int] | None = None,
+        ) -> mx.array:
+            process = draft_processor(requests, columns, active)
+            return mx.argmax(process(logits) if process else logits, axis=-1)
+
         def advance(
-            tokens: mx.array, _hidden: None, step: int, active: Sequence[int]
+            tokens: mx.array,
+            _hidden: None,
+            columns: Sequence[mx.array],
+            active: Sequence[int],
         ) -> tuple[mx.array, None]:
             mx.async_eval(tokens)
-            return self._draft_step(plans, tokens, step, active), None
+            logits = self._draft_step(plans, tokens, len(columns), active)
+            return draw(logits, columns, active), None
 
         limits = [plan.limit for plan in plans]
         drafts = draft_autoregressive(
-            first_tokens, None, limits=limits, advance=advance
+            draw(first_logits), None, limits=limits, advance=advance
         )
         # Snapshot the K-1 slots actually written by lookahead. A late read
         # must never populate a replacement request's ledger.
@@ -651,7 +664,7 @@ class DraftModelProposer(NoOwnKVProposer):
             position += 1
         return position
 
-    def _ingest_and_draft_first(
+    def _ingest_logits(
         self, plans: list[_DraftPlan], offset_caches: list[OffsetCache]
     ) -> mx.array:
         # Use decode for short ingests to avoid scanning the whole context in tiled prefill (#482).
@@ -674,15 +687,9 @@ class DraftModelProposer(NoOwnKVProposer):
                 merge_verify_windows=self._ingest_window_mismatch() is None,
             )
             try:
-                last = self._project_ingest_rows(
-                    input_ids,
-                    offset_caches,
-                    last_rows,
-                )
+                return self._project_ingest_rows(input_ids, offset_caches, last_rows)
             finally:
                 clear_context()
-
-            return mx.argmax(last, axis=-1)
 
         # Chunk long prefills to bound dispatch time and peak logits memory.
         max_len = max(len(plan.ingest_tokens) for plan in plans)
@@ -717,10 +724,7 @@ class DraftModelProposer(NoOwnKVProposer):
             for selected_index, (plan_index, _) in enumerate(final_row_indices):
                 final_rows[plan_index] = selected[selected_index]
 
-        last = mx.stack(
-            [final_rows[plan_index] for plan_index in range(len(plans))], axis=0
-        )
-        return mx.argmax(last, axis=-1)
+        return mx.stack([final_rows[i] for i in range(len(plans))])
 
     def _project_ingest_rows(
         self,
@@ -769,7 +773,7 @@ class DraftModelProposer(NoOwnKVProposer):
         finally:
             clear_context()
 
-        return mx.argmax(logits[0], axis=-1)
+        return logits[0]
 
 
 def resolve_draft_dims(

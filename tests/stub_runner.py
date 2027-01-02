@@ -314,14 +314,11 @@ def make_stub_runner(
         "pp": None,
         "_pp_model": None,
         "_model_adapter": DefaultModelAdapter(),
-        "_spec_decode_controller": SpeculativeDecodeController(
-            runner._next_native_sample_key
-        ),
+        "_spec_decode_controller": SpeculativeDecodeController(),
         "kv_heads_per_layer": None,
         "head_dim_per_layer": None,
         "sliding_window_per_layer": None,
         "use_async_scheduling": True,
-        "_native_sampling_step": 0,
         "_structured_output_applier": MetalStructuredOutputApplier(mask_stride=1),
         "_prompt_logprobs_tracker": PromptLogprobsTracker(),
         "_lora": MetalLoRARuntime(),
