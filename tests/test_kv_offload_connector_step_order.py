@@ -98,7 +98,6 @@ def _pipelined_decode_step(runner, spy_group, tag: str, *, sync_loads=False):
         token_ids=[3, 9],
         prompt_len=1,
         sampling_params=SamplingParams(temperature=0.0),
-        generator=None,
         generated_tokens=1,
     )
     runner._paged_request_seq_lens = {"r0": 1}
@@ -382,7 +381,6 @@ def test_pipelined_step_without_connector_carries_no_connector_output(
         token_ids=[3, 9],
         prompt_len=1,
         sampling_params=SamplingParams(temperature=0.0),
-        generator=None,
         generated_tokens=1,
     )
     runner._paged_request_seq_lens = {"r0": 1}

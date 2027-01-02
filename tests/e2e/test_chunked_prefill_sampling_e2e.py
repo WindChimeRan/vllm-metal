@@ -11,7 +11,6 @@ import pytest
 
 def _run_chunked_prefill_sampling(with_draft):
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    import torch
     from vllm import LLM, SamplingParams
 
     model = "Qwen/Qwen3-0.6B"
@@ -38,23 +37,17 @@ def _run_chunked_prefill_sampling(with_draft):
 
     def sample(*args, **kwargs):
         state = runner._execute_model_state
-        tracked = [
-            (pr, rng, rng.get_state())
-            for pr in state.prefill_reqs
-            if (rng := runner._request_states[pr.req_id].generator) is not None
-        ]
         result = original_sample(*args, **kwargs)
         batch, _ = result
-        for pr, rng, before in tracked:
+        for pr in state.prefill_reqs:
+            if runner._request_states[pr.req_id].sampling_params.seed is None:
+                continue
             if pr.prompt_len is not None:
                 stats["final"] += 1
-                assert not torch.equal(rng.get_state(), before)
+                assert len(batch.sampled_tokens[batch.req_id_to_index[pr.req_id]]) == 1
                 continue
             stats["intermediate"] += 1
             stats["mixed"] += bool(state.decode_reqs)
-            assert torch.equal(rng.get_state(), before), (
-                "An intermediate chunk consumed the request's sampling RNG"
-            )
             output_idx = batch.req_id_to_index[pr.req_id]
             assert batch.sampled_tokens[output_idx] == []
             assert batch.sample_logprobs[output_idx] is None

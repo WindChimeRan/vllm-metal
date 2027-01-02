@@ -16,7 +16,6 @@ vllm-metal validates these variables when the engine configuration is created an
 | `VLLM_METAL_MODELSCOPE_CACHE` | None | Specify the absolute path of the local model |
 | `VLLM_METAL_DECODE_PIPELINE` | `1` | Overlap native sampling with the next decode step, including seeded requests. Speculative decoding disables this pipeline. Set to `0` to sample synchronously. |
 | `VLLM_METAL_COMPILED_MLP` | `0` | Opt-in compiled stateless-MLP dispatch: decode-shaped MLP/MoE block calls run through an `mx.compile` trace, fusing the per-layer elementwise glue and cutting the per-step op count. Outputs are bitwise identical to the eager dispatch for quantized checkpoints (unquantized fp16 fusion may differ at the ulp level). LoRA serves keep the eager path. Off by default while the dispatch gathers serve mileage; set to `1` to enable. |
-| `VLLM_METAL_NATIVE_SAMPLING` | `1` | Use MLX for temperature, top-k, top-p and min-p sampling. Set to `0` to use Torch for random draws and disable drafting for sampled requests. Greedy sampling is unchanged. See [sampling and reproducibility](#scheduling-and-sampling). |
 | `VLLM_METAL_BUILD_FROM_SOURCE` | `0` | Compile the native `_paged_ops` Metal extension from source at runtime instead of loading the prebuilt artifact shipped in the wheel. For kernel developers / source installs; requires the Xcode command-line tools (`clang++`). Off by default — release wheels ship the `.so` prebuilt. See [Contributing](CONTRIBUTING.md). |
 | `VLLM_METAL_SPEC_INGEST_CHUNK` | `1024` | Maximum number of cold draft-model KV-ingest tokens processed per forward ([issue #482](https://github.com/vllm-project/vllm-metal/issues/482)). Chunking bounds each dispatch stall and the peak logits allocation; a multiple of the KV block size is recommended. Set to `0` to restore single-forward ingest; a non-integer or negative value fails the startup. |
 | `VLLM_METAL_VISIBLE_DEVICES` | — | Set automatically by the Ray executor per worker (the device-control var); not user-configurable. See [Distributed](distributed.md). |
@@ -69,16 +68,18 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 
 ## Scheduling and sampling
 
-Structured requests can use MLX from the first token, including seeded draws.
-Grammar steps run synchronously. If any request needs penalties, sample logprobs,
-allowed-token IDs, bad words or `logit_bias`, its sampling group uses Torch.
 MLX suppresses stop tokens until `min_tokens`, including during speculative
-verification, unless the grammar allows only stop tokens.
+verification. If a grammar allows only stop tokens, they remain available.
 
-MLX and Torch use different random streams. Switching samplers can change the
-output for the same seed. MLX uses the seed and output position. Reproducing
-a sequence requires identical logits and sampling parameters. Batch shape can
-change logits, and unseeded draws also depend on scheduling and batch order.
+The MLX backend uses one sampler for all generation requests. Grammar steps
+run synchronously. Other single-token decode steps can overlap the next forward
+pass even when a request uses penalties or asks for logprobs.
+
+Seeded draws use the request seed and output position. Requests that previously
+used Torch can produce different tokens after upgrading.
+Reproducing the sequence requires identical logits and sampling parameters.
+Batch shape can change logits, and unseeded draws also depend on scheduling
+and batch order.
 
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported with pipeline

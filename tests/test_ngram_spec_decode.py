@@ -37,13 +37,11 @@ def _proposer(
     )
 
 
-def _request_state(
-    token_ids: list[int], *, temperature: float = 0.0, generated_tokens: int = 1
-) -> RequestState:
+def _request_state(token_ids: list[int], *, generated_tokens: int = 1) -> RequestState:
     return RequestState(
         token_ids=list(token_ids),
         prompt_len=len(token_ids) - generated_tokens,
-        sampling_params=SamplingParams(temperature=temperature),
+        sampling_params=SamplingParams(temperature=0),
         generated_tokens=generated_tokens,
     )
 
@@ -199,11 +197,11 @@ class TestNgramProposer:
 
         assert proposer.propose(ctx) is None
 
-    @pytest.mark.parametrize("temperature,max_tokens", [(0.8, 16), (0.0, 1)])
-    def test_skips_ineligible_request(self, temperature, max_tokens) -> None:
+    @pytest.mark.parametrize("options", [{"logprobs": 0}, {"max_tokens": 1}])
+    def test_skips_ineligible_request(self, options) -> None:
         proposer = _proposer()
-        state = _request_state([1, 2, 3, 1, 2, 3, 1, 2], temperature=temperature)
-        state.sampling_params.max_tokens = max_tokens
+        state = _request_state([1, 2, 3, 1, 2, 3, 1, 2])
+        state.sampling_params = SamplingParams(**options)
         ctx = _context(decode_reqs=[("r0", state)])
 
         assert proposer.propose(ctx) is None

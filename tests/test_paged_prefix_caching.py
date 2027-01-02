@@ -18,7 +18,6 @@ import vllm_metal.v1.model_runner as mr
 from tests.stub_runner import make_stub_runner
 from vllm_metal.attention import context as pac
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
-from vllm_metal.v1.sampling_batch import _SamplingResult
 
 
 def _make_paged_runner() -> mr.MetalModelRunner:
@@ -111,28 +110,19 @@ class TestPagedPrefixCacheHit:
 class TestSamplingMetadataWithPenalties:
     """Verify advanced sampling uses full prompt on prefix cache hits."""
 
-    def test_sampling_metadata_uses_full_prompt_with_penalties(self) -> None:
+    def test_repetition_penalty_includes_cached_prefix(self) -> None:
         """Pass the cached prefix to sampling so penalties see the full prompt."""
         runner = _make_paged_runner()
         prompt = [10, 20, 30, 40, 50, 60, 70, 80]
         num_computed = 4
-        runner.model.return_value = mx.zeros((1, len(prompt) - num_computed, 100))
-        runner._sampler = MagicMock()
+        logits = mx.zeros((1, len(prompt) - num_computed, 100))
+        logits[0, -1, 10] = 10.0
+        logits[0, -1, 99] = 9.5
+        runner.model.return_value = logits
         new_req = _make_new_req("req-1", prompt, num_computed_tokens=num_computed)
-        new_req.sampling_params = SamplingParams(
-            temperature=0.8, repetition_penalty=1.2
-        )
-        sched_out = _make_scheduler_output([new_req])
-
-        with patch(
-            "vllm_metal.v1.sampling_batch.sample_with_torch",
-            return_value=_SamplingResult([99]),
-        ) as sample:
-            runner.execute_model(sched_out)
-            runner.sample_tokens(None)
-
-        sample.assert_called_once()
-        assert sample.call_args.args[1].prompt_token_id_lists == [prompt]
+        new_req.sampling_params = SamplingParams(temperature=0, repetition_penalty=1.2)
+        runner.execute_model(_make_scheduler_output([new_req]))
+        assert runner.sample_tokens(None).sampled_token_ids == [[99]]
 
 
 def _make_cached_scheduler_output(
@@ -171,7 +161,6 @@ class TestMixedDecodeAndPrefixHitPrefill:
             token_ids=prompt_a + [99],
             prompt_len=len(prompt_a),
             sampling_params=SamplingParams(temperature=0.0),
-            generator=None,
             generated_tokens=1,
             block_ids=[[0, 1]],
         )
@@ -235,7 +224,6 @@ class TestCachedRequestContinuation:
             token_ids=list(prompt),
             prompt_len=len(prompt),
             sampling_params=SamplingParams(temperature=0.0),
-            generator=None,
             generated_tokens=0,
             block_ids=[block_ids],
         )
@@ -270,7 +258,6 @@ class TestCachedRequestContinuation:
             token_ids=list(prompt),
             prompt_len=len(prompt),
             sampling_params=SamplingParams(temperature=0.0),
-            generator=None,
             generated_tokens=0,
             block_ids=[block_ids],
         )

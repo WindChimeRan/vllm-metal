@@ -49,7 +49,6 @@ def _decode_state() -> mr.RequestState:
         token_ids=[3, 9],
         prompt_len=1,
         sampling_params=SamplingParams(temperature=0.0),
-        generator=None,
         generated_tokens=1,
     )
 

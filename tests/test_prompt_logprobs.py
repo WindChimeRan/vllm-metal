@@ -76,6 +76,14 @@ class TestGatherPromptLogprobs:
         # Token 1 in row 0 is the third highest logit; token 0 in row 1 the highest.
         assert tensors.selected_token_ranks.tolist() == [3, 1]
 
+    def test_top_scores_include_clustered_winners_and_partial_block(self) -> None:
+        logits = mx.array(
+            [[7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.0]]
+        )
+        scores = gather_prompt_logprobs(logits, [2], num_logprobs=3)
+        assert scores.logprob_token_ids.tolist() == [[2, 12, 0, 1]]
+        assert scores.selected_token_ranks.item() == 4
+
     def test_zero_logprobs_keeps_only_the_target_column(self) -> None:
         logits = mx.array([[0.0, 2.0, 1.0]], dtype=mx.float32)
 

@@ -87,7 +87,7 @@ def test_other_eligibility_gates_do_not_log_context_fallback(mode, info):
     state = _request_state(scheduler_block_ids=[0, 1], token_ids=list(range(33)))
     ctx = _context("r", state, {"r": state}, num_speculative_tokens=3)
     if mode == "ineligible":
-        state.sampling_params = SamplingParams(temperature=1.0)
+        state.sampling_params = SamplingParams(logprobs=0)
     elif mode == "no_sample":
         ctx = replace(ctx, decode_token_ids=[[]])
     else:

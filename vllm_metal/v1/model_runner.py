@@ -108,11 +108,8 @@ from vllm_metal.v1.pooling.validation import validate_pooling_request
 from vllm_metal.v1.prompt_logprobs import (
     PromptLogprobsTracker,
 )
-from vllm_metal.v1.sampling import Sampler
 from vllm_metal.v1.sampling_batch import (
-    NativeSamplingPlan,
     SamplingBatch,
-    create_request_generator,
     mask_token_ids,
     native_sampling_key,
     sample_decode_tokens,
@@ -180,7 +177,6 @@ class RequestState:
     prompt_len: int
     sampling_params: SamplingParams  # Sampling parameters for this request
     pooling_params: PoolingParams | None = None
-    generator: torch.Generator | None = None
     generated_tokens: int = 0
     block_ids: list[list[int]] = field(
         default_factory=list
@@ -404,7 +400,6 @@ class MetalModelRunner:
         self.scheduler_config = vllm_config.scheduler_config
         self.use_async_scheduling = bool(self.scheduler_config.async_scheduling)
         self.metal_config = get_config()
-        self._native_sampling_enabled = envs.VLLM_METAL_NATIVE_SAMPLING
         self._native_sampling_step = 0
         self._model_adapter: ModelAdapter = DefaultModelAdapter(
             HubCache.from_config(vllm_config)
@@ -413,7 +408,7 @@ class MetalModelRunner:
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
         self._spec_decode_controller = SpeculativeDecodeController(
-            self._next_native_sample_key if self._native_sampling_enabled else None
+            self._next_native_sample_key
         )
 
         self.model: Any = None
@@ -449,10 +444,6 @@ class MetalModelRunner:
         # Image-block state; lives outside RequestState because a
         # one-step prefill has no RequestState during its forward.
         self._mm_bidi_states: dict[str, _MMBidiState] = {}
-
-        # vLLM Sampler for token sampling with temperature, top_k, top_p support.
-        # It takes the configured logprobs mode, as vLLM's GPU runner does.
-        self._sampler = Sampler(logprobs_mode=self.model_config.logprobs_mode)
 
         self._draft_token_ids: DraftTokenIds | PendingDraftTokens | None = None
         # KV connector driver, built by register_kv_connector_caches.
@@ -1758,7 +1749,6 @@ class MetalModelRunner:
         has_prefill_phase = False
         states_missing = False
         decode_req_ids: list[str] = []
-        native_sampling = True
         for req_id in cached_reqs.req_ids:
             state = self._request_states.get(req_id)
             if state is None:
@@ -1768,9 +1758,6 @@ class MetalModelRunner:
                 has_prefill_phase = True
                 continue
             decode_req_ids.append(req_id)
-            native_sampling = native_sampling and NativeSamplingPlan.supports(
-                state.sampling_params, allow_random=self._native_sampling_enabled
-            )
 
         step = SchedulerStepShape(
             has_new_requests=(
@@ -1784,24 +1771,11 @@ class MetalModelRunner:
             ),
             has_structured_output=scheduler_output.has_structured_output_requests,
             decode_req_ids=tuple(decode_req_ids),
-            native_sampling=native_sampling,
         )
         return self._decode_pipeline.evaluate_gate(step)
 
     def _next_native_sample_key(self) -> mx.array:
-        """Derive a fresh key without retaining a lazy MLX RNG dependency.
-
-        The zero-based counter advances per native sampling sub-batch with
-        unseeded random rows (decode, drafted rows and prefill count
-        separately). Greedy, seeded-only and torch calls do not advance it.
-        Deferred sampling advances at graph construction, never again at
-        resolution.
-        """
-        if not self._native_sampling_enabled:
-            raise RuntimeError(
-                "native sampling key requested while native sampling is disabled "
-                "— gate desync."
-            )
+        """Advance once per unseeded random draw when building the graph."""
         key = native_sampling_key(
             self.model_config.seed, self._native_sampling_step, domain="engine"
         )
@@ -1900,10 +1874,7 @@ class MetalModelRunner:
                 grammar_output, decode_segments, prefill_reqs, logits_cu_seqlens, logits
             )
 
-        vocab_size = self._vocab_size
-        next_native_rng_key = (
-            self._next_native_sample_key if self._native_sampling_enabled else None
-        )
+        mode = self.model_config.logprobs_mode
         if has_scheduled_drafts:
             decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
             decode_logprobs_rows: list[LogprobsLists | None] = [None] * len(decode_reqs)
@@ -1939,9 +1910,8 @@ class MetalModelRunner:
                         0, mx.array([seg.start_row for _, _, seg in plain_items]), :
                     ],
                     [state for _, (_, state), _ in plain_items],
-                    self._sampler,
-                    vocab_size=vocab_size,
-                    next_native_rng_key=next_native_rng_key,
+                    logprobs_mode=mode,
+                    next_native_rng_key=self._next_native_sample_key,
                 )
                 for plain_index, (decode_index, _, _) in enumerate(plain_items):
                     decode_token_ids[decode_index] = [
@@ -1956,9 +1926,8 @@ class MetalModelRunner:
             decode_result = sample_decode_tokens(
                 logits,
                 decode_reqs,
-                self._sampler,
-                vocab_size=vocab_size,
-                next_native_rng_key=next_native_rng_key,
+                logprobs_mode=mode,
+                next_native_rng_key=self._next_native_sample_key,
             )
             decode_token_ids = [[token_id] for token_id in decode_result.token_ids]
             decode_logprobs = decode_result.logprobs
@@ -1972,9 +1941,8 @@ class MetalModelRunner:
             ],
             logits_cu_seqlens,
             num_decode_segments,
-            self._sampler,
-            vocab_size=vocab_size,
-            next_native_rng_key=next_native_rng_key,
+            logprobs_mode=mode,
+            next_native_rng_key=self._next_native_sample_key,
         )
 
         # ---- update decode state ----
@@ -2656,20 +2624,16 @@ class MetalModelRunner:
             # Preemption retains the old state for in-flight sampling. Only
             # readmission replaces its history with the scheduler's snapshot.
             preempted = self._request_states[req_id]
-            generator = preempted.generator
             mrope_position_delta = preempted.mrope_position_delta
             self._awaiting_readmission.remove(req_id)
             self._paged_request_seq_lens.pop(req_id, None)
             self._mm_bidi_states.pop(req_id, None)
-        else:
-            generator = create_request_generator(sampling_params)
 
         state = RequestState(
             token_ids=list(new_req.prefill_token_ids),
             prompt_len=new_req.prompt_len,
             sampling_params=sampling_params,
             pooling_params=new_req.pooling_params,
-            generator=generator,
             block_ids=self._copy_paged_block_ids(new_req.block_ids),
             lora_id=_lora_id_from_request_data(new_req),
             mrope_position_delta=mrope_position_delta,
@@ -3170,15 +3134,10 @@ class MetalModelRunner:
         return None
 
     def _submit_deferred_decode_sample(self) -> MetalAsyncModelRunnerOutput:
-        """Submit a lazy sample and defer its sync one step.
+        return self._decode_pipeline.submit(self._build_deferred_decode_sample)
 
-        All value-independent bookkeeping happens here so the next step's
-        ``execute_model`` sees advanced ``generated_tokens`` / seq lens; the
-        token VALUES land later via ``DecodePipeline.resolve`` through direct
-        ``RequestState`` references (never through runner dicts).
-        Seeded keys use the pre-increment ``generated_tokens`` count, matching
-        the synchronous path's output length even before token backfill.
-        """
+    def _build_deferred_decode_sample(self) -> PendingSampleStep:
+        """Advance lengths now and backfill the sampled IDs at resolution."""
         paged_state = self._execute_model_state
         assert paged_state is not None
         self._execute_model_state = None
@@ -3197,16 +3156,13 @@ class MetalModelRunner:
         assert logits is not None
         self._draft_token_ids = None
 
-        tokens = SamplingBatch.native_sample_tokens(
+        sample = SamplingBatch.from_requests(
             self._mask_sampling_logits(logits[0, : len(decode_reqs), :]),
-            [state.sampling_params for _, state in decode_reqs],
-            next_native_rng_key=(
-                self._next_native_sample_key if self._native_sampling_enabled else None
-            ),
-            output_lengths=[state.generated_tokens for _, state in decode_reqs],
+            [state for _, state in decode_reqs],
+            next_native_rng_key=self._next_native_sample_key,
+            logprobs_mode=self.model_config.logprobs_mode,
         )
-        # Queue the draw before encoding the next forward.
-        mx.async_eval(tokens)
+        mx.async_eval(sample.tokens, sample.scores)
 
         entries: list[PendingBackfillEntry] = []
         for row, (req_id, state) in enumerate(decode_reqs):
@@ -3235,13 +3191,11 @@ class MetalModelRunner:
         # step's stores, and the next step submits them before their blocks are
         # reused. See tests/test_kv_offload_connector_step_order.py.
         take_results = self._kv_connector().transfer_results_taker()
-        return self._decode_pipeline.submit(
-            PendingSampleStep(
-                tokens=tokens,
-                entries=tuple(entries),
-                batch=batch,
-                scheduler_output=paged_state.scheduler_output,
-                kv_connector_output=self.finish_kv_connector_step(),
-                take_kv_transfer_results=take_results,
-            )
+        return PendingSampleStep(
+            sample=sample,
+            entries=tuple(entries),
+            batch=batch,
+            scheduler_output=paged_state.scheduler_output,
+            kv_connector_output=self.finish_kv_connector_step(),
+            take_kv_transfer_results=take_results,
         )

@@ -9,7 +9,6 @@ from weakref import ref
 import mlx.core as mx
 import numpy as np
 import pytest
-import torch
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import (
@@ -37,8 +36,6 @@ from vllm_metal.attention.context import clear_context, get_context
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.sdpa import SDPAPagedAttentionRuntime
 from vllm_metal.distributed.pipeline import PipelineGroup
-from vllm_metal.v1.sampling import Sampler
-from vllm_metal.v1.sampling_batch import create_request_generator
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 from vllm_metal.v1.spec_decode.draft_model_proposer import DraftModelProposer
 from vllm_metal.v1.spec_decode.mtp.gemma4.assistant import Gemma4MTPDraftSeed
@@ -261,20 +258,6 @@ class TestV1MetalModelRunnerGenerate:
         with pytest.raises(NotImplementedError, match="custom logits processors"):
             mr.MetalModelRunner(vllm_config)
 
-    @pytest.mark.parametrize(
-        "logprobs_mode",
-        ["raw_logprobs", "raw_logits", "processed_logprobs", "processed_logits"],
-    )
-    def test_init_passes_logprobs_mode_to_sampler(
-        self, monkeypatch: pytest.MonkeyPatch, runner_config, logprobs_mode: str
-    ) -> None:
-        # --logprobs-mode must reach the sample-logprobs path, not only prompt logprobs.
-        monkeypatch.setattr(mr, "entry_points", lambda **_: (), raising=False)
-        runner_config.model_config.logprobs_mode = logprobs_mode
-        runner = mr.MetalModelRunner(runner_config)
-
-        assert runner._sampler.logprobs_mode == logprobs_mode
-
     def test_init_reads_masked_token_ids(self, monkeypatch, runner_config) -> None:
         monkeypatch.setattr(mr, "entry_points", lambda **_: (), raising=False)
         runner_config.model_config.masked_token_ids = [3, 3]
@@ -285,52 +268,10 @@ class TestV1MetalModelRunnerGenerate:
         assert masked.tolist() == [[[0, 1, 2, -mx.inf], [4, 5, 6, -mx.inf]]]
         assert logits.tolist() == masked.tolist()
 
-    @pytest.mark.parametrize("enabled", [False, True])
-    def test_native_rng_retains_only_an_integer_counter(
-        self, monkeypatch: pytest.MonkeyPatch, runner_config, enabled: bool
-    ) -> None:
-        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
-        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", str(int(enabled)))
-        monkeypatch.setattr(
-            mx.random, "split", Mock(side_effect=AssertionError("No lazy key chain"))
-        )
-        runner = mr.MetalModelRunner(runner_config)
-        initial_state = vars(runner).copy()
-        assert not hasattr(runner, "_native_sample_key")
-        assert runner._native_sampling_enabled is enabled
-        assert type(runner._native_sampling_step) is int
-        assert runner._native_sampling_step == 0
-        assert not any(isinstance(value, mx.array) for value in initial_state.values())
-
-        if enabled:
-            # Leave keys unevaluated while advancing: only the integer may change.
-            keys = [runner._next_native_sample_key() for _ in range(4)]
-            assert vars(runner) == {**initial_state, "_native_sampling_step": 4}
-            mx.eval(*keys)
-            assert len({tuple(key.tolist()) for key in keys}) == 4
-        else:
-            with pytest.raises(RuntimeError, match="native sampling is disabled"):
-                runner._next_native_sample_key()
-            assert vars(runner) == initial_state
-
-    @pytest.mark.parametrize("enabled", [False, True])
-    def test_init_drafts_sampled_requests_only_with_native_sampling(
-        self, monkeypatch: pytest.MonkeyPatch, runner_config, enabled: bool
-    ) -> None:
-        monkeypatch.setattr(mr, "entry_points", lambda **_: ())
-        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", str(int(enabled)))
-        controller = mr.MetalModelRunner(runner_config)._spec_decode_controller
-        state = SimpleNamespace(
-            sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
-        )
-
-        assert controller.draft_limit(state, [1], 3) == (3 if enabled else 0)
-
     def test_each_verify_call_draws_from_its_own_engine_key(
         self, monkeypatch: pytest.MonkeyPatch, runner_config
     ) -> None:
         monkeypatch.setattr(mr, "entry_points", lambda **_: ())
-        monkeypatch.setenv("VLLM_METAL_NATIVE_SAMPLING", "1")
         runner = mr.MetalModelRunner(runner_config)
         state = SimpleNamespace(
             sampling_params=SamplingParams(temperature=0.7), generated_tokens=1
@@ -524,7 +465,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             token_ids=token_ids,
             prompt_len=1,
             sampling_params=SamplingParams(temperature=temperature),
-            generator=None,
             generated_tokens=len(token_ids) - 1,
         )
 
@@ -1288,13 +1228,9 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert req_state.generated_tokens == 3
         assert runner._paged_request_seq_lens["r0"] == 3
 
-    @pytest.mark.parametrize(
-        "temperature,native", [(0.0, False), (0.7, False), (0.7, True)]
-    )
-    def test_plain_decode_alongside_drafts(self, temperature, native) -> None:
+    @pytest.mark.parametrize("temperature", [0.0, 0.7])
+    def test_plain_decode_alongside_drafts(self, temperature) -> None:
         runner = self._make_runner()
-        runner._native_sampling_enabled = native
-        runner._sampler = Sampler()
         draft = self._make_state([1, 6])
         plain = self._make_state([2, 3], temperature=temperature)
         plain.sampling_params.top_k = 1
@@ -1311,30 +1247,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert output.sampled_token_ids == [[7, 9], [4]]
         assert draft.token_ids == [1, 6, 7, 9]
         assert plain.token_ids == [2, 3, 4]
-        assert runner._native_sampling_step == int(native)
+        assert runner._native_sampling_step == int(temperature > 0)
 
-    def test_prompt_logprobs_decode_stays_native(self, monkeypatch) -> None:
-        monkeypatch.setenv("VLLM_METAL_DECODE_PIPELINE", "1")
+    def test_mixed_decode_applies_grammar_before_min_tokens(self) -> None:
         runner = self._make_runner()
-        runner._native_sampling_enabled = True
-        runner._paged_attention_runtime = object()
-        state = self._make_state([1, 6])
-        state.sampling_params = SamplingParams(temperature=0.7, prompt_logprobs=0)
-        runner._request_states["r0"] = state
-        scheduler_output = self._make_scheduler_output(
-            {"r0": 1}, {}, num_spec_tokens_to_schedule=0
-        )
-        scheduler_output.scheduled_cached_reqs.req_ids = ["r0"]
-
-        decision = runner._evaluate_pipeline_gate(scheduler_output)
-
-        assert decision.eligible
-
-    @pytest.mark.parametrize("enabled", [False, True])
-    def test_mixed_decode_applies_grammar_before_min_tokens(self, enabled) -> None:
-        runner = self._make_runner()
-        runner._native_sampling_enabled = enabled
-        runner._sampler = Sampler()
 
         def state(temperature, seed=None):
             params = SamplingParams(
@@ -1349,12 +1265,10 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
                 [1, 2],
                 1,
                 params,
-                generator=create_request_generator(params),
                 generated_tokens=1,
             )
 
         seeded = state(1.0, 42)
-        before = seeded.generator.get_state()
         reqs = [("random", state(1.0)), ("seeded", seeded), ("greedy", state(0.0))]
         scheduled = self._make_scheduler_output({rid: 1 for rid, _ in reqs}, {}, 0)
         scheduled.has_structured_output_requests = True
@@ -1369,25 +1283,22 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         )
         output = runner.sample_tokens(grammar)
         assert output.sampled_token_ids == [[7], [5], [9]]
-        assert runner._native_sampling_step == int(enabled)
-        assert seeded.generator.get_state().equal(before) == enabled
+        assert runner._native_sampling_step == 1
 
     @pytest.mark.parametrize(
-        "fallback,prefill_token,decode_token",
+        "penalized,prefill_token,decode_token",
         [(None, 5, 6), ("decode", 5, 4), ("prefill", 7, 6)],
     )
-    def test_masked_decode_and_final_prefill_choose_samplers_independently(
-        self, fallback, prefill_token, decode_token
+    def test_masked_decode_and_final_prefill_apply_penalties_independently(
+        self, penalized, prefill_token, decode_token
     ) -> None:
         runner = self._make_runner()
-        runner._native_sampling_enabled = True
-        runner._sampler = Sampler()
 
         def params(phase):
             return SamplingParams(
                 temperature=0.7,
                 top_k=1,
-                repetition_penalty=2.0 if phase == fallback else 1.0,
+                repetition_penalty=2.0 if phase == penalized else 1.0,
                 structured_outputs=StructuredOutputsParams(regex="[0-9]+"),
             )
 
@@ -1414,15 +1325,13 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert output.sampled_token_ids == [[prefill_token], [decode_token]]
         assert state.token_ids == [1, 6, decode_token]
         assert runner._request_states["p"].token_ids == [5, prefill_token]
-        assert runner._native_sampling_step == (2 if fallback is None else 1)
+        assert runner._native_sampling_step == 2
 
     @pytest.mark.parametrize("draft_temperature", [0.0, 0.7])
     def test_masked_draws_before_and_after_drafted_rows(
         self, draft_temperature
     ) -> None:
         runner = self._make_runner()
-        runner._native_sampling_enabled = True
-        runner._sampler = Sampler()
         runner._spec_decode_controller = SpeculativeDecodeController(
             runner._next_native_sample_key
         )
@@ -1458,26 +1367,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert draft.token_ids == [3, 4, 7, 9]
         assert last.token_ids == [2, 3, 5]
         assert runner._native_sampling_step == 1 + int(draft_temperature > 0)
-
-    def test_rejects_sampled_drafts_without_native_sampling(self) -> None:
-        runner = self._make_runner()
-        req_state = self._make_state([1, 6], temperature=0.7)
-        decode_reqs = [("r0", req_state)]
-        scheduler_output = self._make_scheduler_output(
-            {"r0": 2},
-            {"r0": [7]},
-        )
-        self._install_paged_state(
-            runner,
-            decode_reqs,
-            self._make_logits([7, 9]),
-            scheduler_output,
-        )
-
-        with pytest.raises(NotImplementedError, match="with native sampling"):
-            runner.sample_tokens(grammar_output=None)
-
-        assert req_state.token_ids == [1, 6]
 
 
 class TestV1MetalModelRunnerExecuteModel:
@@ -1624,7 +1513,6 @@ class TestV1MetalModelRunnerExecuteModel:
             token_ids=[1],
             prompt_len=1,
             sampling_params=SamplingParams(),
-            generator=None,
             generated_tokens=0,
         )
         slot = runtime.state_manager.assign_step_slots(["done"])[0]
@@ -1659,7 +1547,6 @@ class TestV1MetalModelRunnerExecuteModel:
             token_ids=[1, 6],
             prompt_len=1,
             sampling_params=SamplingParams(),
-            generator=None,
             generated_tokens=1,
             block_ids=[[0]],
         )
@@ -1910,7 +1797,6 @@ class TestV1MetalModelRunnerGDNSubmit:
             token_ids=[1],
             prompt_len=1,
             sampling_params=SamplingParams(),
-            generator=None,
             generated_tokens=0,
         )
         runner._paged_request_seq_lens["done"] = 1
@@ -1988,7 +1874,6 @@ class TestV1MetalModelRunnerGDNLifecycle:
             token_ids=[1, 2],
             prompt_len=2,
             sampling_params=SamplingParams(),
-            generator=None,
             generated_tokens=0,
         )
         runner._request_states[req_id] = state
@@ -2060,7 +1945,6 @@ class TestV1MetalModelRunnerGDNLifecycle:
             token_ids=[5, 6],
             prompt_len=1,
             sampling_params=SamplingParams(),
-            generator=None,
             generated_tokens=1,
         )
         decode_state.block_ids = [[0]]
@@ -2106,7 +1990,6 @@ class TestV1MetalModelRunnerGDNLifecycle:
             token_ids=[1],
             prompt_len=1,
             sampling_params=SamplingParams(),
-            generator=None,
             generated_tokens=0,
         )
         runner._paged_request_seq_lens["done"] = 1
@@ -2335,9 +2218,7 @@ class TestStartPagedForwardSelectiveLogits:
         state = runner._execute_model_state
         assert state is not None and state.logits is not None
         # The fake head broadcasts one row across both requests.
-        result = mr.sample_decode_tokens(
-            state.logits, state.decode_reqs, runner._sampler, vocab_size=16
-        )
+        result = mr.sample_decode_tokens(state.logits, state.decode_reqs)
         assert result.token_ids == [14]
         assert state.logits[0, 1].tolist() == list(range(16))
 
@@ -2468,7 +2349,6 @@ class TestStartPagedForwardSelectiveLogits:
             token_ids=token_ids,
             prompt_len=1,
             sampling_params=SamplingParams(temperature=0.0),
-            generator=None,
             generated_tokens=len(token_ids) - 1,
             block_ids=[[0, 1]],
         )
@@ -3181,51 +3061,6 @@ class TestPipelineGateSpecDecodeDerivation:
         )
 
     @pytest.mark.parametrize(
-        "enabled,params,eligible",
-        [
-            (True, SamplingParams(temperature=0.7, top_k=20, top_p=0.95), True),
-            (True, SamplingParams(temperature=0.7, seed=7), True),
-            (False, SamplingParams(temperature=0.7), False),
-            (False, SamplingParams(temperature=0.7, seed=7), False),
-            (
-                True,
-                SamplingParams(temperature=0, min_tokens=2, stop_token_ids=[3]),
-                True,
-            ),
-            (
-                True,
-                SamplingParams(
-                    temperature=0.7, seed=7, min_tokens=2, stop_token_ids=[3]
-                ),
-                True,
-            ),
-            (True, SamplingParams(temperature=0, logit_bias={1: 5.0}), False),
-            (True, SamplingParams(temperature=0.7, logit_bias={1: 5.0}), False),
-        ],
-        ids=[
-            "random",
-            "seeded",
-            "disabled",
-            "seeded-disabled",
-            "greedy-min",
-            "seeded-min",
-            "greedy-bias",
-            "random-bias",
-        ],
-    )
-    def test_decode_pipeline_requires_native_sampling(self, enabled, params, eligible):
-        runner = self._runner()
-        runner._native_sampling_enabled = enabled
-        runner._request_states["r0"] = mr.RequestState(
-            [1, 7], 1, params, generated_tokens=1
-        )
-
-        decision = runner._evaluate_pipeline_gate(self._cached_decode_output("r0"))
-        assert decision.eligible is eligible
-        if not eligible:
-            assert decision.reason == "non-native sampling"
-
-    @pytest.mark.parametrize(
         ("mrope_position_delta", "requires_explicit_positions"),
         [(-2, False), (None, True)],
         ids=["mm-request", "text-on-explicit-position-adapter"],
@@ -3245,7 +3080,6 @@ class TestPipelineGateSpecDecodeDerivation:
                 token_ids=[1, 7],
                 prompt_len=1,
                 sampling_params=SamplingParams(temperature=0.0),
-                generator=None,
                 generated_tokens=1,
                 mrope_position_delta=mrope_position_delta,
             )
@@ -3314,7 +3148,6 @@ class TestDeferredDecodeSampleThreading:
             token_ids=[3, 9],
             prompt_len=1,
             sampling_params=SamplingParams(temperature=0.0),
-            generator=None,
             generated_tokens=1,
         )
 
@@ -3358,17 +3191,13 @@ class TestDeferredDecodeSampleThreading:
             token_ids=[3, 9],
             prompt_len=1,
             sampling_params=SamplingParams(temperature=0.7, top_k=1, top_p=1.0),
-            generator=None,
             generated_tokens=1,
         )
 
-    def test_sync_and_deferred_native_sampling_share_counter(self) -> None:
+    def test_sync_and_deferred_sampling_share_counter(self) -> None:
         """Sync/deferred transitions preserve RNG consumption and token ownership."""
         runner = make_stub_runner(model_args={"vocab_size": 4})
-        runner._native_sampling_enabled = True
         expected_steps = 0
-        runner._sampler = Mock(spec=Sampler)
-        runner._sampler.forward.side_effect = Sampler().forward
 
         # 1. Synchronous prefill advances the native sampling counter.
         runner._decode_pipeline.begin_step(
@@ -3397,7 +3226,6 @@ class TestDeferredDecodeSampleThreading:
 
         expected_steps += 1
         assert runner._native_sampling_step == expected_steps
-        runner._sampler.forward.assert_not_called()
         assert result.req_ids == ["r0"]
         assert result.sampled_token_ids == [[2]]
         state = runner._request_states["r0"]
@@ -3415,7 +3243,6 @@ class TestDeferredDecodeSampleThreading:
         assert isinstance(deferred_output, mr.MetalAsyncModelRunnerOutput)
         assert state.token_ids == [3, 2, mr.PENDING_TOKEN_PLACEHOLDER]
         assert runner._decode_pipeline.has_pending
-        runner._sampler.forward.assert_not_called()
 
         # 3. execute_model calls begin_step before building the mixed forward.
         runner._decode_pipeline.begin_step(
@@ -3446,9 +3273,8 @@ class TestDeferredDecodeSampleThreading:
         )
         result = runner.sample_tokens(grammar_output=None)
 
-        expected_steps += 1
+        expected_steps += 2
         assert runner._native_sampling_step == expected_steps
-        runner._sampler.forward.assert_called_once()
         assert result.req_ids == ["p0", "r0"]
         assert result.sampled_token_ids == [[2], [1]]
         assert runner._request_states["p0"].token_ids == [3, 2]
@@ -3477,12 +3303,15 @@ class TestDeferredDecodeSampleThreading:
         assert result.sampled_token_ids == [[1]]
         assert state.token_ids == [3, 2, 1, 1, 1]
         assert runner._native_sampling_step == expected_steps
-        runner._sampler.forward.assert_called_once()
 
-    def test_deferred_random_step_samples_natively_and_backfills(self) -> None:
+    @pytest.mark.parametrize(
+        "mode,score", [("raw_logits", 0.0), ("processed_logits", -float("inf"))]
+    )
+    def test_deferred_step_backfills_tokens_and_scores(self, mode, score) -> None:
         runner = make_stub_runner(model_args={"vocab_size": 4})
-        runner._native_sampling_enabled = True
+        runner.model_config.logprobs_mode = mode
         state = self._random_decode_state()
+        state.sampling_params.logprob_token_ids = [0]
         runner._paged_request_seq_lens = {"r0": 1}
         runner._execute_model_state = self._paged_state(runner, [("r0", state)])
         runner._decode_pipeline.begin_step(
@@ -3496,6 +3325,33 @@ class TestDeferredDecodeSampleThreading:
         assert runner._native_sampling_step == 1
         assert state.token_ids[-1] == 1
         assert result.sampled_token_ids == [[1]]
+        assert result.logprobs.logprob_token_ids.tolist() == [[1, 0]]
+        assert result.logprobs.logprobs[0, 1] == score
+
+    @pytest.mark.parametrize("control", ["penalty", "bad_word"])
+    def test_deferred_sampling_sees_the_previous_draw(self, control) -> None:
+        runner = make_stub_runner(_paged_attention_runtime=ForwardOutputRuntimeStub([]))
+        state = self._random_decode_state()
+        if control == "penalty":
+            state.sampling_params.presence_penalty = 1.0
+        else:
+            state.sampling_params._bad_words_token_ids = [[1, 1]]
+        runner._request_states["r0"] = state
+        outputs = []
+        for _ in range(2):
+            paged = self._paged_state(runner, [("r0", state)])
+            paged.scheduler_output.scheduled_cached_reqs.req_ids = ["r0"]
+            decision = runner._evaluate_pipeline_gate(paged.scheduler_output)
+            assert decision.eligible
+            runner._decode_pipeline.begin_step(decision)
+            runner._execute_model_state = paged._replace(
+                logits=mx.array([[[0.0, 2.0, 1.5, 0.0]]])
+            )
+            outputs.append(runner.sample_tokens(None))
+        assert [output.get_output().sampled_token_ids for output in outputs] == [
+            [[1]],
+            [[2]],
+        ]
 
     @pytest.mark.parametrize(
         ("seeds", "steps_per_call"),
@@ -3510,7 +3366,6 @@ class TestDeferredDecodeSampleThreading:
         for deferred in (False, True):
             runner = make_stub_runner(
                 model_args={"vocab_size": 512},
-                _native_sampling_enabled=True,
                 _native_sampling_step=11,
             )
             decode_reqs = []
@@ -3678,50 +3533,6 @@ class TestDeferredDecodeSampleThreading:
         assert decision.eligible is False
         assert decision.reason == "cached request without a pending row"
 
-    def test_sample_tokens_routes_eligible_step_to_deferred_submit(self) -> None:
-        # The public engine seam: an eligible step's sample_tokens call must
-        # return the deferred async output, not a synchronous one.
-        runner = make_stub_runner()
-        state = self._decode_state("r0")
-        runner._paged_request_seq_lens = {"r0": 1}
-        runner._execute_model_state = self._paged_state(runner, [("r0", state)])
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=True, reason="eligible")
-        )
-
-        output = runner.sample_tokens(None)
-
-        assert isinstance(output, mr.MetalAsyncModelRunnerOutput)
-
-    def test_sample_tokens_routes_ineligible_step_to_synchronous_path(
-        self, monkeypatch
-    ) -> None:
-        runner = make_stub_runner()
-        state = self._decode_state("r0")
-        runner._execute_model_state = self._paged_state(runner, [("r0", state)])
-        runner._decode_pipeline.begin_step(
-            mr.PipelineGateDecision(eligible=False, reason="prefill-phase requests")
-        )
-        calls: list[str] = []
-        paged_state = runner._execute_model_state
-
-        def fake_sample_paged_batch(grammar_output=None):
-            calls.append("sync")
-            return mr._ExecutionBatch(), paged_state.scheduler_output
-
-        def unexpected_deferred_submit():
-            raise AssertionError("ineligible step must not defer its sample")
-
-        monkeypatch.setattr(runner, "_sample_paged_batch", fake_sample_paged_batch)
-        monkeypatch.setattr(
-            runner, "_submit_deferred_decode_sample", unexpected_deferred_submit
-        )
-
-        output = runner.sample_tokens(None)
-
-        assert calls == ["sync"]
-        assert isinstance(output, ModelRunnerOutput)
-
     def test_sample_tokens_rejects_grammar_output_on_eligible_step(self) -> None:
         runner = make_stub_runner()
         state = self._decode_state("r0")
@@ -3867,8 +3678,11 @@ class TestDeferredDecodeSampleThreading:
             runner, [("r0", state)], prefill_reqs=[prefill]
         )
 
+        runner._decode_pipeline.begin_step(
+            mr.PipelineGateDecision(eligible=True, reason="test")
+        )
         with pytest.raises(RuntimeError, match="pure single-token decode batch"):
-            runner._submit_deferred_decode_sample()
+            runner.sample_tokens(None)
 
 
 def _body_stub(input_ids, cache=None):
@@ -3979,7 +3793,6 @@ class TestIntermediateBodyOnlyForward:
                 token_ids=[3, 9],
                 prompt_len=1,
                 sampling_params=SamplingParams(temperature=0.0),
-                generator=None,
                 generated_tokens=1,
                 block_ids=[[2]],
             )
@@ -4166,13 +3979,10 @@ class TestIntermediateBodyOnlyForward:
 
     def test_intermediate_only_skips_sampling_even_with_logits(self) -> None:
         runner = make_stub_runner(model=SimpleNamespace())
-        generator = torch.Generator().manual_seed(7)
-        generator_state_before = generator.get_state()
         runner._request_states["r0"] = mr.RequestState(
             [5, 6, 7],
             3,
             SamplingParams(temperature=0.8, seed=7, logprobs=1),
-            generator=generator,
         )
         request = mr.PrefillRequest(
             req_id="r0",
@@ -4200,17 +4010,14 @@ class TestIntermediateBodyOnlyForward:
 
         assert result_batch.sampled_tokens == [[]]
         assert runner._paged_request_seq_lens["r0"] == 2
-        assert torch.equal(generator.get_state(), generator_state_before)
 
 
 @pytest.mark.parametrize("has_final_prefill", [False, True])
 def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefill):
-    runner = make_stub_runner(model_args={"vocab_size": 8}, _sampler=Sampler())
+    runner = make_stub_runner(model_args={"vocab_size": 8})
     runner._drafter = Mock()
     runner._drafter.propose.return_value = None
     params = SamplingParams(temperature=0.8, seed=7, logprobs=2)
-    generator = torch.Generator().manual_seed(7)
-    before = generator.get_state()
     prefills = [mr.PrefillRequest("chunk", [1, 2], [[0]], None, 0, None)]
     if has_final_prefill:
         prefills.append(mr.PrefillRequest("final", [3, 4], [[1]], 2, 0, None))
@@ -4229,7 +4036,6 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
         token_ids=[1, 2, 3, 4],
         prompt_len=4,
         sampling_params=params,
-        generator=generator,
         block_ids=[[0]],
     )
     boundaries = list(range(0, 2 * len(prefills) + 1, 2))
@@ -4251,7 +4057,6 @@ def test_intermediate_prefill_keeps_rng_and_drafter_bookkeeping(has_final_prefil
 
     result, _ = runner._sample_paged_batch()
 
-    assert torch.equal(generator.get_state(), before)
     assert result.sampled_tokens[0] == []
     assert result.sample_logprobs[0] is None
     assert runner._request_states["chunk"].token_ids == [1, 2, 3, 4]
@@ -4456,15 +4261,12 @@ class TestRequestAdmission:
         )
         return batch.paged_prefill_entries[0]
 
-    def _preempted_runner(
-        self, generator: torch.Generator | None = None
-    ) -> mr.MetalModelRunner:
+    def _preempted_runner(self) -> mr.MetalModelRunner:
         runner = make_stub_runner()
         runner._request_states["r"] = mr.RequestState(
             token_ids=[1, 2, 3, 4, 5, 6, 99],
             prompt_len=4,
             sampling_params=SamplingParams(),
-            generator=generator,
             generated_tokens=3,
         )
         return runner
@@ -4488,8 +4290,7 @@ class TestRequestAdmission:
     def test_readmission_continues_from_prefill_tokens(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        generator = torch.Generator().manual_seed(0)
-        runner = self._preempted_runner(generator)
+        runner = self._preempted_runner()
         runner._paged_attention_runtime = Mock(spec=SDPAPagedAttentionRuntime)
         runner._paged_scheduler_group_indices = (0,)
         runner._request_states["r"].block_ids = [[0, 1]]
@@ -4508,7 +4309,6 @@ class TestRequestAdmission:
         state = runner._request_states["r"]
         assert entry.prefill.token_ids == [6]
         assert entry.prefill.start_pos == 5
-        assert state.generator is generator
         assert entry.result_mode == "final"
         assert state.token_ids == [1, 2, 3, 4, 5, 6]
         assert state.prompt_len == 4
@@ -4525,7 +4325,6 @@ class TestRequestAdmission:
         monkeypatch.setattr(mr, "prepare_grouped", lambda *a, **k: None)
         runner = make_stub_runner(
             model_args={"vocab_size": 512},
-            _native_sampling_enabled=True,
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
             _intermediate_forward_supported=False,
             num_layers=0,
@@ -4694,8 +4493,7 @@ class TestRequestAdmission:
     def test_finished_id_reentering_in_the_same_step_is_admitted_fresh(
         self,
     ) -> None:
-        old_generator = torch.Generator().manual_seed(42)
-        runner = self._preempted_runner(old_generator)
+        runner = self._preempted_runner()
         runner._request_states["r"].mrope_position_delta = -2
         new_req = self._new_req(
             [7, 8, 9, 10],
@@ -4710,8 +4508,7 @@ class TestRequestAdmission:
         assert entry.prefill.prompt_len == 4
         assert entry.result_mode == "final"
         state = runner._request_states["r"]
-        assert state.generator is not old_generator
-        assert state.generator.initial_seed() == 7
+        assert state.sampling_params.seed == 7
         assert state.mrope_position_delta is None
 
     @pytest.mark.parametrize("preempted", [False, True], ids=["fresh", "readmitted"])
@@ -4722,7 +4519,6 @@ class TestRequestAdmission:
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
             block_size=16,
             _intermediate_forward_supported=False,
-            _sampler=Sampler(),
             num_layers=0,
         )
         seen_inputs = []
@@ -4778,7 +4574,6 @@ class TestRequestAdmission:
             model_args={"vocab_size": 8},
             _paged_attention_runtime=ForwardOutputRuntimeStub([]),
             block_size=16,
-            _sampler=Sampler(),
             num_layers=0,
         )
         seen_inputs = []

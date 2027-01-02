@@ -138,10 +138,6 @@ class MetalWorker(WorkerBase):
         logger.info(f"MLX device set to: {mx.default_device()}")
         set_wired_limit()
 
-        # ``self.device`` is the upstream WorkerBase contract field for the
-        # torch device. Torch sampling deliberately does not follow it: the
-        # sampler is pinned to ``SamplingBatch.SAMPLER_DEVICE`` (CPU) because
-        # MPS ``exponential_()`` can corrupt sampled tokens (#622).
         self.device = MetalPlatform.get_torch_device(0)
         logger.info(f"PyTorch device set to: {self.device}")
 

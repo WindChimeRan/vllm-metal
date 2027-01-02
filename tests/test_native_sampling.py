@@ -13,13 +13,22 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from tests.stub_runner import make_stub_runner
 from vllm_metal.metal import get_ops
 from vllm_metal.v1.sampling_batch import (
-    NativeSamplingPlan,
     SamplingBatch,
     native_sampling_key,
 )
 
 VOCAB_SIZE = 512
 BATCH_SIZE = 4
+
+
+def _draw(logits: mx.array, params: list[SamplingParams], key: mx.array) -> mx.array:
+    tokens, _ = SamplingBatch.sample(
+        logits,
+        params,
+        next_native_rng_key=lambda: key,
+        output_lengths=[0] * len(params),
+    )
+    return tokens
 
 
 def _reference_filtered_logits(
@@ -46,42 +55,6 @@ def _random_params(**overrides) -> SamplingParams:
     defaults = {"temperature": 0.7, "top_k": 20, "top_p": 0.95}
     defaults.update(overrides)
     return SamplingParams(**defaults)
-
-
-class TestNativeSamplingEligibility:
-    def test_mixed_filters_and_seeds_can_share_a_native_draw(self) -> None:
-        params = [
-            _random_params(temperature=0.0),
-            _random_params(seed=7, min_p=0.1),
-            _random_params(temperature=1.0, top_k=40, top_p=0.8, logprob_token_ids=[]),
-        ]
-        assert NativeSamplingPlan.select(params, lambda: mx.random.key(0))
-
-    @pytest.mark.parametrize(
-        "overrides",
-        [
-            {"frequency_penalty": 0.5},
-            {"presence_penalty": 0.5},
-            {"repetition_penalty": 1.2},
-            {"logprobs": 1},
-            {"logprob_token_ids": [1, 2]},
-            {"allowed_token_ids": [1, 2]},
-            {"logit_bias": {1: 5.0}},
-        ],
-    )
-    @pytest.mark.parametrize("temperature", [0.0, 0.7])
-    def test_unsupported_options_fall_back(self, temperature, overrides) -> None:
-        params = SamplingParams(temperature=temperature, **overrides)
-        assert not NativeSamplingPlan.supports(params, allow_random=True)
-
-    def test_empty_batch_has_no_plan(self) -> None:
-        assert not NativeSamplingPlan.select([], None)
-
-    @pytest.mark.parametrize("temperature", [0.0, 0.7])
-    def test_bad_words_fall_back(self, temperature) -> None:
-        params = SamplingParams(temperature=temperature)
-        params._bad_words_token_ids = [[99]]
-        assert not NativeSamplingPlan.supports(params, allow_random=True)
 
 
 def test_duplicate_stop_ids_do_not_restore_a_blocked_grammar_token() -> None:
@@ -460,12 +433,12 @@ class TestTopKTopPMaskParity:
             Mock(side_effect=AssertionError("Unexpected vocabulary sort")),
         )
 
-        actual = SamplingBatch.native_sample_tokens(
+        actual = SamplingBatch.sample(
             logits,
             params,
             next_native_rng_key=lambda: key,
             output_lengths=[0, 0],
-        )
+        )[0]
 
         assert actual.tolist() == expected.tolist()
 
@@ -482,9 +455,7 @@ class TestMlxRandomTokens:
 
         drawn = set()
         for seed in range(50):
-            tokens = SamplingBatch._native_random_tokens(
-                logits, params, mx.random.key(seed)
-            )
+            tokens = _draw(logits, params, mx.random.key(seed))
             mx.eval(tokens)
             drawn.add(int(tokens.tolist()[0]))
 
@@ -507,7 +478,7 @@ class TestMlxRandomTokens:
         key = mx.random.key(1)
         for _ in range(200):
             key, subkey = mx.random.split(key)
-            tokens = SamplingBatch._native_random_tokens(logits, params, subkey)
+            tokens = _draw(logits, params, subkey)
             mx.eval(tokens)
             g, n, w = tokens.tolist()
             greedy_row.add(g)
@@ -529,7 +500,7 @@ class TestMlxRandomTokens:
         key = mx.random.key(0)
         for _ in range(200):
             key, subkey = mx.random.split(key)
-            tokens = SamplingBatch._native_random_tokens(logits, params, subkey)
+            tokens = _draw(logits, params, subkey)
             mx.eval(tokens)
             sampled.extend(tokens.tolist())
 
@@ -543,12 +514,8 @@ class TestMlxRandomTokens:
         mx.eval(logits)
         key = mx.random.key(13)
 
-        huge = SamplingBatch._native_random_tokens(
-            logits, [_random_params(top_k=top_k)] * BATCH_SIZE, key
-        )
-        disabled = SamplingBatch._native_random_tokens(
-            logits, [_random_params(top_k=0)] * BATCH_SIZE, key
-        )
+        huge = _draw(logits, [_random_params(top_k=top_k)] * BATCH_SIZE, key)
+        disabled = _draw(logits, [_random_params(top_k=0)] * BATCH_SIZE, key)
         mx.eval(huge, disabled)
 
         assert huge.tolist() == disabled.tolist()
@@ -559,8 +526,8 @@ class TestMlxRandomTokens:
         params = [_random_params()] * BATCH_SIZE
         key = mx.random.key(11)
 
-        first = SamplingBatch._native_random_tokens(logits, params, key)
-        second = SamplingBatch._native_random_tokens(logits, params, key)
+        first = _draw(logits, params, key)
+        second = _draw(logits, params, key)
         mx.eval(first, second)
 
         assert first.tolist() == second.tolist()
@@ -579,7 +546,7 @@ class TestMlxRandomTokens:
         key = mx.random.key(7)
         for _ in range(100):
             key, subkey = mx.random.split(key)
-            tokens = SamplingBatch._native_random_tokens(logits, params, subkey)
+            tokens = _draw(logits, params, subkey)
             mx.eval(tokens)
             cold_row.add(tokens.tolist()[0])
             hot_row.add(tokens.tolist()[1])
@@ -598,7 +565,7 @@ class TestMlxRandomTokens:
         draws = 0
         for _ in range(400):
             key, subkey = mx.random.split(key)
-            tokens = SamplingBatch._native_random_tokens(logits, params, subkey)
+            tokens = _draw(logits, params, subkey)
             mx.eval(tokens)
             for token in tokens.tolist():
                 counts[token] += 1
@@ -630,24 +597,14 @@ class TestNativeSamplingKey:
 
     @pytest.mark.parametrize("seed", [0, 42, -7])
     def test_engine_seed_and_step_reproduce_keys_and_tokens(self, seed: int) -> None:
-        runner = make_stub_runner(
-            _native_sampling_enabled=True, _native_sampling_step=11
-        )
+        runner = make_stub_runner(_native_sampling_step=11)
         runner.model_config.seed = seed
         key = runner._next_native_sample_key()
         same_key = native_sampling_key(seed, 11, domain="engine")
         next_key = runner._next_native_sample_key()
         logits = mx.zeros((8, VOCAB_SIZE))
         params = [_random_params(temperature=0.8, top_k=0, top_p=1.0)] * 8
-        tokens = [
-            SamplingBatch.native_sample_tokens(
-                logits,
-                params,
-                next_native_rng_key=lambda k=k: k,
-                output_lengths=[0] * len(params),
-            )
-            for k in (key, same_key, next_key)
-        ]
+        tokens = [_draw(logits, params, k) for k in (key, same_key, next_key)]
         mx.eval(key, same_key, next_key, *tokens)
         assert key.tolist() == same_key.tolist()
         assert key.tolist() != next_key.tolist()
@@ -658,9 +615,7 @@ class TestNativeSamplingKey:
     def test_runner_keys_respect_engine_seed(self, seeds: tuple[int, int]) -> None:
         keys = []
         for seed in seeds:
-            runner = make_stub_runner(
-                _native_sampling_enabled=True, _native_sampling_step=11
-            )
+            runner = make_stub_runner(_native_sampling_step=11)
             runner.model_config.seed = seed
             keys.append(runner._next_native_sample_key())
         mx.eval(*keys)
@@ -678,12 +633,12 @@ class TestSeededNativeSampling:
         engine_seed: int = 0,
     ) -> list[int]:
         key = mx.random.key(engine_seed)
-        tokens = SamplingBatch.native_sample_tokens(
+        tokens = SamplingBatch.sample(
             logits,
             params,
             next_native_rng_key=lambda: key,
             output_lengths=output_lengths,
-        )
+        )[0]
         mx.eval(tokens)
         return tokens.tolist()
 
@@ -700,15 +655,15 @@ class TestSeededNativeSampling:
         self, params: list[SamplingParams], steps_per_call: int
     ) -> None:
         logits = mx.random.normal((len(params), VOCAB_SIZE), key=mx.random.key(3))
-        runner = make_stub_runner(_native_sampling_enabled=True)
+        runner = make_stub_runner()
         steps = 4
         for n in range(steps):
-            tokens = SamplingBatch.native_sample_tokens(
+            tokens = SamplingBatch.sample(
                 logits,
                 params,
                 next_native_rng_key=runner._next_native_sample_key,
                 output_lengths=[n] * len(params),
-            )
+            )[0]
             mx.eval(tokens)
         assert runner._native_sampling_step == steps_per_call * steps
 
@@ -782,13 +737,8 @@ class TestSeededNativeSampling:
         plain = [_random_params(temperature=1.0, top_k=0, top_p=1.0)] * 3
         with_seed = [plain[0], _random_params(seed=5), plain[2]]
         key = mx.random.key(77)
-        base = SamplingBatch._native_random_tokens(logits, plain, key)
-        mixed = SamplingBatch.native_sample_tokens(
-            logits,
-            with_seed,
-            next_native_rng_key=lambda: key,
-            output_lengths=[0, 0, 0],
-        )
+        base = _draw(logits, plain, key)
+        mixed = _draw(logits, with_seed, key)
         mx.eval(base, mixed)
         assert [base.tolist()[i] for i in (0, 2)] == [mixed.tolist()[i] for i in (0, 2)]
 
