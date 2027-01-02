@@ -113,7 +113,10 @@ class Gemma4MTPAssistantRuntime:
         context_size = 0
 
         def advance(
-            ids: mx.array, hidden: mx.array, _step: int, active: Sequence[int]
+            ids: mx.array,
+            hidden: mx.array,
+            _columns: Sequence[mx.array],
+            active: Sequence[int],
         ) -> tuple[mx.array, mx.array]:
             nonlocal context_size
             if len(active) != context_size:
@@ -132,7 +135,7 @@ class Gemma4MTPAssistantRuntime:
             return tokens, feedback[0]
 
         try:
-            tokens, feedback = advance(ids, hidden, 0, range(len(seeds)))
+            tokens, feedback = advance(ids, hidden, (), range(len(seeds)))
             return draft_autoregressive(
                 tokens, feedback, limits=limits, advance=advance
             )

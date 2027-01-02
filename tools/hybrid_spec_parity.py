@@ -117,8 +117,8 @@ def run_child(
     verify_stats: list[dict] = []
     orig = sd_mod.SpeculativeDecodeController.verify
 
-    def spy(self, logits, decode_reqs, decode_segments):
-        out = orig(self, logits, decode_reqs, decode_segments)
+    def spy(self, logits, decode_reqs, decode_segments, **kwargs):
+        out = orig(self, logits, decode_reqs, decode_segments, **kwargs)
         for segment, ids in zip(decode_segments, out.token_ids, strict=True):
             verify_stats.append(
                 {
@@ -214,8 +214,6 @@ def run_child(
         cache_config = llm.llm_engine.vllm_config.cache_config
         block_size = cache_config.block_size
         singles, batch = build_cases(tok, block_size)
-        # Requesting logprobs changes the greedy sampling path and disables
-        # n-gram drafting. Both arms must use these identical settings.
         sp = SamplingParams(**SAMPLING_KWARGS)
 
         results: dict[str, list[int]] = {}

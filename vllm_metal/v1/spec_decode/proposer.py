@@ -129,7 +129,9 @@ def draft_autoregressive[H: (mx.array, None)](
     hidden: H,
     *,
     limits: Sequence[int],
-    advance: Callable[[mx.array, H, int, Sequence[int]], tuple[mx.array, H]],
+    advance: Callable[
+        [mx.array, H, Sequence[mx.array], Sequence[int]], tuple[mx.array, H]
+    ],
 ) -> mx.array:
     """Drop rows at their limits and restore request order in each output column."""
     batch = tokens.shape[0]
@@ -147,7 +149,7 @@ def draft_autoregressive[H: (mx.array, None)](
             active = [active[j] for j in keep]
             output_rows = mx.array(active, dtype=mx.int32)
             next_exit = min(limits[i] for i in active)
-        tokens, hidden = advance(tokens, hidden, step, active)
+        tokens, hidden = advance(tokens, hidden, columns, active)
         if output_rows is None:
             columns.append(tokens)
         else:

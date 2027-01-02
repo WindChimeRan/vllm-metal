@@ -67,7 +67,7 @@ def test_steady_ingest_prepares_decode_rows() -> None:
     model = _ContextCapture()
     plan = _plan(n_ingest=4, draft_seq_len=8192)
 
-    _proposer(model)._ingest_and_draft_first([plan], [])
+    _proposer(model)._ingest_logits([plan], [])
 
     ctx = model.ctx
     assert ctx.num_decode_requests == 1
@@ -83,7 +83,7 @@ def test_large_ingest_keeps_prefill_path() -> None:
     n = _DECODE_INGEST_MAX_TOKENS + 1
     plan = _plan(n_ingest=n, draft_seq_len=0)
 
-    _proposer(model)._ingest_and_draft_first([plan], [])
+    _proposer(model)._ingest_logits([plan], [])
 
     ctx = model.ctx
     assert ctx.num_decode_requests == 0
@@ -96,7 +96,7 @@ def test_threshold_boundary_takes_decode_path() -> None:
     model = _ContextCapture()
     plan = _plan(n_ingest=_DECODE_INGEST_MAX_TOKENS, draft_seq_len=64)
 
-    _proposer(model)._ingest_and_draft_first([plan], [])
+    _proposer(model)._ingest_logits([plan], [])
 
     assert model.ctx.num_decode_requests == 1
     assert len(model.ctx.cu_seqlens) == _DECODE_INGEST_MAX_TOKENS + 1
@@ -109,7 +109,7 @@ def test_mixed_plans_route_by_largest_ingest() -> None:
     small = _plan(n_ingest=2, draft_seq_len=32)
     big = _plan(n_ingest=_DECODE_INGEST_MAX_TOKENS + 8, draft_seq_len=0)
 
-    _proposer(model)._ingest_and_draft_first([small, big], [])
+    _proposer(model)._ingest_logits([small, big], [])
 
     ctx = model.ctx
     assert ctx.num_decode_requests == 0
@@ -122,7 +122,7 @@ def test_ingest_window_merged_when_eligible() -> None:
     model = _ContextCapture()
     plan = _plan(n_ingest=4, draft_seq_len=8192)
 
-    _proposer(model, merge_ingest_windows=True)._ingest_and_draft_first([plan], [])
+    _proposer(model, merge_ingest_windows=True)._ingest_logits([plan], [])
 
     ctx = model.ctx
     assert ctx.num_decode_requests == 1
@@ -138,7 +138,7 @@ def test_ingest_window_stays_expanded_by_constructor_default() -> None:
     model = _ContextCapture()
     plan = _plan(n_ingest=4, draft_seq_len=8192)
 
-    _proposer(model)._ingest_and_draft_first([plan], [])
+    _proposer(model)._ingest_logits([plan], [])
 
     assert model.ctx.cu_seqlens == [0, 1, 2, 3, 4]
     assert model.ctx.verify_window_q == 1
@@ -153,7 +153,7 @@ def test_ingest_window_mixed_lengths() -> None:
         _plan(n_ingest=2, draft_seq_len=4096),
     ]
 
-    _proposer(model, merge_ingest_windows=True)._ingest_and_draft_first(plans, [])
+    _proposer(model, merge_ingest_windows=True)._ingest_logits(plans, [])
 
     ctx = model.ctx
     assert ctx.num_decode_requests == 2

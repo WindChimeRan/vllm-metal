@@ -1,24 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end gate for draft-model speculative decoding on Metal.
+"""Check same-weight drafting against greedy outputs and allow only near-tie rejections.
 
-With draft == target == ``Qwen/Qwen3-0.6B`` under greedy decoding, every draft
-token equals the target's own argmax, so drafts are accepted and speculative
-decoding reproduces plain greedy decoding token-for-token, except where the
-draft and the target winner are a numerical tie the two forwards can split. The
-greedy goldens are the same ones ``test_paged_deterministic`` pins.
-
-Process isolation: build exactly ONE engine per process (target + draft model +
-two paged caches). Run on its own:
-
-    PYTHONPATH=$PWD VLLM_ENABLE_V1_MULTIPROCESSING=0 \
-      python -m pytest tests/test_spec_decode_draft_model_e2e.py -v -s -m slow
-
-Numerical note: the verify forward runs the K+1 verification rows through the
-QKV/MLP/LM-head GEMMs with M=K+1 (vs M=1 for plain decode); per the documented
-MLX batch/M-size FP behavior the two forwards can split a tie and reject a
-draft. That is tolerated only when it is an actual tie (``_is_numerical_tie``);
-a draft rejected with a real score gap still fails. Two prompts also have a
-documented paged output fallback (GOLDEN_PAGED_FALLBACK) for the output check.
+Run this file alone so the engine owns its KV cache budget.
 """
 
 from __future__ import annotations
@@ -34,17 +17,6 @@ MAX_TOKENS = 10
 NUM_SPECULATIVE_TOKENS = 3
 GPU_MEMORY_UTILIZATION = 0.2
 
-PROMPTS = [
-    "The capital of France is",
-    "The weather today is not",
-    "One plus one equals",
-    "The largest planet in our solar system is",
-    "Water boils at a temperature of",
-    "Machine learning is",
-]
-
-# Plain-greedy reference, shared with test_paged_deterministic. SD with the same
-# model as draft and target must reproduce these greedy tokens.
 # fmt: off
 GOLDEN_MLX = {
     "The capital of France is":                   [12095, 13, 576, 6722, 315, 9625, 374, 1083, 279, 6722],
@@ -55,9 +27,7 @@ GOLDEN_MLX = {
     "Machine learning is":                        [264, 7988, 5392, 429, 702, 13791, 1506, 279, 2070, 315],
 }
 
-# Prompts whose top-2 logits at the divergence step are within ULP; the paged
-# path can legitimately pick a different argmax than MLX. Same documented
-# exceptions as test_paged_deterministic.
+# Paged and dense forwards can split a BF16 tie. Keep exact continuations.
 GOLDEN_PAGED_FALLBACK = {
     "One plus one equals":                        [825, 13, 3776, 5519, 825, 16819, 1378, 13, 3776, 5519],
     "The capital of France is":                   [12095, 13, 576, 6722, 315, 15344, 374, 21718, 13, 576],
@@ -141,15 +111,8 @@ def _greedy(llm: LLM, prompts: list[str]) -> dict[str, list[int]]:
 
 class TestDraftModelSpecDecode:
     @pytest.mark.slow
-    @pytest.mark.parametrize("prompt", PROMPTS)
+    @pytest.mark.parametrize("prompt", GOLDEN_MLX)
     def test_single_stream_lossless_and_fully_accepted(self, sd_engine, prompt):
-        """Greedy draft-model SD must (a) reproduce plain greedy token-for-token
-        and (b/c) accept every draft the target does not reject over a real
-        logit gap; a rejection is allowed only when the draft and target winner
-        are a numerical tie. Output alone is not enough: verification corrects
-        an inert drafter, so the acceptance check is the proof the draft model
-        actually ran and proposed the target's tokens.
-        """
         runner = sd_engine.llm_engine.model_executor.driver_worker.model_runner
         controller = runner._spec_decode_controller
         original_verify = controller.verify
@@ -159,8 +122,8 @@ class TestDraftModelSpecDecode:
         # not the engine loop.
         real_mismatches: list[tuple[int, int, int, float]] = []
 
-        def tie_checking_verify(logits, decode_reqs, decode_segments):
-            result = original_verify(logits, decode_reqs, decode_segments)
+        def tie_checking_verify(logits, decode_reqs, decode_segments, **kwargs):
+            result = original_verify(logits, decode_reqs, decode_segments, **kwargs)
             # verify stops at the first per-segment mismatch, so accepted =
             # len(output) - 1 locates the one rejected draft (if any).
             for segment, output_ids in zip(
@@ -188,7 +151,6 @@ class TestDraftModelSpecDecode:
             mp.setattr(controller, "verify", tie_checking_verify)
             token_ids = _greedy(sd_engine, [prompt])[prompt]
 
-        # (a) lossless vs greedy goldens (two prompts sit on a documented ULP tie)
         expected = GOLDEN_MLX[prompt]
         fallback = GOLDEN_PAGED_FALLBACK.get(prompt)
         assert token_ids in (expected, fallback), (
@@ -197,10 +159,6 @@ class TestDraftModelSpecDecode:
             + (f"\n  fallback: {fallback}" if fallback else "")
         )
 
-        # (b) the drafter genuinely ran AND landed on the target's own tokens:
-        # drafted > 0 only proves the proposer ran; accepted > 0 rules out a
-        # broken draft cache whose every proposal is corrected as a permitted
-        # near-tie.
         assert stats["drafted"] > 0, "no drafts proposed — inert drafter"
         assert stats["accepted"] > 0, (
             "no draft accepted outright — every proposal was corrected; a broken "
@@ -208,8 +166,6 @@ class TestDraftModelSpecDecode:
             "target keeps"
         )
 
-        # (c) every draft the target rejected is a numerical tie, not a real
-        # score gap (a real gap means stale draft KV or a wrong block table).
         assert not real_mismatches, (
             f"{prompt!r}: target rejected a draft with a real logit gap, not a "
             f"{MAX_TIE_ULPS}-ULP tie — stale draft KV / wrong block table.  "

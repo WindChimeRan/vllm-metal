@@ -76,11 +76,15 @@ The MLX backend uses one sampler for all generation requests. Grammar steps
 run synchronously. Other single-token decode steps can overlap the next forward
 pass even when a request uses penalties or asks for logprobs.
 
-Seeded draws use the request seed and output position. Requests that previously
-used Torch can produce different tokens after upgrading.
-Reproducing the sequence requires identical logits and sampling parameters.
-Batch shape can change logits, and unseeded draws also depend on scheduling
-and batch order.
+MLX and MPS use the request seed and sequence position for sampling.
+On MLX, upgrading can change the generated text even with the same seed.
+Without a seed, MLX picks one on admission and keeps it across preemption.
+Batch shape can change model logits. Metal supports FP32 Gumbel sampling
+and rejects `--use-fp64-gumbel` for text generation.
+
+For structured outputs on MLX, `raw_logprobs` and `raw_logits` describe the
+distribution before the grammar mask. Use `processed_logprobs` or
+`processed_logits` to score the constrained choices.
 
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported with pipeline

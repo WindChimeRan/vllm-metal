@@ -109,8 +109,9 @@ class SamplingTransform : public Primitive {
           MTL::Size::Make(output.shape(0), 1, 1),
           MTL::Size::Make(kSamplingFilterThreadgroupSize, 1, 1));
     } else {
+      encoder.set_bytes(static_cast<uint32_t>(inputs[4].shape(1)), 7);
       encoder.dispatch_threads(MTL::Size::Make(vocab, inputs[3].shape(0), 1),
-                               MTL::Size::Make(256, 1, 1));
+                               MTL::Size::Make(std::min(256u, vocab), 1, 1));
     }
   }
 
@@ -128,7 +129,8 @@ static void check_sampling_logits(const array& logits) {
 }
 
 array sampling_penalties_primitive_fn(
-    const array& logits, const std::vector<PenaltyWindow>& windows) {
+    const array& logits, const std::vector<PenaltyWindow>& windows,
+    const std::optional<array>& prefix) {
   check_sampling_logits(logits);
   std::vector<array> histories;
   std::vector<float> penalties;
@@ -151,12 +153,20 @@ array sampling_penalties_primitive_fn(
   if (histories.empty() || tokens.size() != static_cast<size_t>(logits.shape(0)))
     throw std::invalid_argument("penalty windows must cover the packed logits");
 
+  // Verification adds one earlier draft per row. A proposer supplies its
+  // entire device prefix for the single next row of each request.
+  if (prefix && (prefix->ndim() != 2 || prefix->shape(0) != logits.shape(0) ||
+                 prefix->dtype() != int32 || windows.size() != tokens.size()))
+    throw std::invalid_argument("expected an int32 draft prefix per request");
+
   auto s = default_stream(Device::gpu);
+  auto ids = prefix ? contiguous(*prefix, false, s)
+                    : array(tokens.data(), {logits.shape(0), 1}, int32);
   return array(logits.shape(), float32, std::make_shared<SamplingPenaltiesPrimitive>(s),
       {contiguous(logits), contiguous(stack(histories, 0, s)),
        array(penalties.data(), {static_cast<int>(histories.size()), 3}, float32),
        array(spans.data(), {static_cast<int>(windows.size()), 3}, int32),
-       array(tokens.data(), {logits.shape(0)}, int32)});
+       ids});
 }
 
 array sampling_filter_primitive_fn(

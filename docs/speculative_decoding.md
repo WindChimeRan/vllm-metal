@@ -33,7 +33,8 @@ come from the target for each accepted token and the correction or bonus.
 Requests can draft before reaching `min_tokens`, even when it equals `max_tokens`.
 The native sampler suppresses stop tokens at each position below the minimum,
 including the bonus token. If a grammar permits only stops, those choices remain
-available. Qwen MTP also masks stop tokens when proposing drafts.
+available. Qwen MTP and standalone draft models apply the same minimum
+length, penalties and bad words to their proposals.
 
 These methods currently have these Metal-specific constraints:
 

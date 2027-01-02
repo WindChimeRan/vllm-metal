@@ -1,22 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""End-to-end gate for n-gram speculative decoding on Metal.
+"""Check greedy parity and real n-gram acceptance on a repeating prompt.
 
-N-gram drafting is lossless by construction: the verify half (greedy argmax over
-the target's own logits) only ever emits the target's tokens, so SD output must
-reproduce plain greedy decoding token-for-token. The greedy goldens are the same
-ones ``test_paged_deterministic`` and the draft-model e2e test pin.
-
-Output equality alone is not proof the drafter ran — verification corrects an inert
-drafter, so a broken proposer would still produce the right tokens at zero speedup.
-``test_ngram_accepts_on_repetitive_prompt`` adds the missing proof: a strongly
-repetitive prompt where the n-gram matcher must find continuations, and we assert
-the verify half *accepted* drafts.
-
-Process isolation: build exactly ONE engine per process (target + n-gram proposer,
-no draft model, no second cache). Run on its own:
-
-    PYTHONPATH=$PWD VLLM_ENABLE_V1_MULTIPROCESSING=0 \
-      python -m pytest tools/test_ngram_spec_decode_e2e.py -v -s -m slow
+Run this file alone so the engine owns its KV cache budget.
 """
 
 from __future__ import annotations
@@ -31,17 +16,6 @@ GPU_MEMORY_UTILIZATION = 0.6
 PROMPT_LOOKUP_MIN = 2
 PROMPT_LOOKUP_MAX = 3
 
-PROMPTS = [
-    "The capital of France is",
-    "The weather today is not",
-    "One plus one equals",
-    "The largest planet in our solar system is",
-    "Water boils at a temperature of",
-    "Machine learning is",
-]
-
-# Plain-greedy reference, shared with test_paged_deterministic and the draft-model
-# e2e test. N-gram SD must reproduce these greedy tokens.
 # fmt: off
 GOLDEN_MLX = {
     "The capital of France is":                   [12095, 13, 576, 6722, 315, 9625, 374, 1083, 279, 6722],
@@ -52,21 +26,16 @@ GOLDEN_MLX = {
     "Machine learning is":                        [264, 7988, 5392, 429, 702, 13791, 1506, 279, 2070, 315],
 }
 
-# Prompts whose top-2 logits at the divergence step are within ULP; the paged
-# path can legitimately pick a different argmax than MLX. Same documented
-# exceptions as test_paged_deterministic.
+# Paged and dense forwards can split a BF16 tie. Keep exact continuations.
 GOLDEN_PAGED_FALLBACK = {
+    # Plain paged decoding puts 518 one BF16 step above 13 after token 30937.
+    "Water boils at a temperature of":            [220, 16, 15, 15, 30937, 518, 5297, 44375, 7262, 13],
     "One plus one equals":                        [825, 13, 3776, 5519, 825, 16819, 1378, 13, 3776, 5519],
     "The capital of France is":                   [12095, 13, 576, 6722, 315, 15344, 374, 21718, 13, 576],
 }
 # fmt: on
 
-# Strongly repetitive prompt: the n-gram matcher reliably finds the "1 2 3 4"
-# cycle and proposes its continuation, so the verify half accepts real drafts.
-# REPETITIVE_GOLDEN is the plain-greedy (no-SD) decode, generated once and pinned
-# so the losslessness check is SD-vs-greedy (not SD-vs-SD). Regenerate by running
-# the same prompt under SamplingParams(temperature=0) with no speculative_config
-# if the tokenizer/model changes.
+# Pin the ordinary greedy continuation of a prompt that triggers drafting.
 REPETITIVE_PROMPT = "1 2 3 4 1 2 3 4 1 2 3 4 1 2 3 4 1 2 3 4"
 REPETITIVE_MAX_TOKENS = 24
 # fmt: off
@@ -139,10 +108,10 @@ def _generate_with_acceptance_counting(llm: LLM, prompt: str, max_tokens: int):
     original_verify = controller.verify
     counts = {"accepted": 0, "drafted": 0}
 
-    def counting_verify(logits, decode_reqs, decode_segments):
+    def counting_verify(logits, decode_reqs, decode_segments, **kwargs):
         # Each verified row is (accepted drafts) + 1 trailing token (bonus on full
         # accept, else the target's correction), so accepted = len - 1.
-        result = original_verify(logits, decode_reqs, decode_segments)
+        result = original_verify(logits, decode_reqs, decode_segments, **kwargs)
         for segment, output_ids in zip(decode_segments, result.token_ids, strict=True):
             counts["drafted"] += len(segment.draft_token_ids)
             counts["accepted"] += len(output_ids) - 1
@@ -157,15 +126,8 @@ def _generate_with_acceptance_counting(llm: LLM, prompt: str, max_tokens: int):
 
 class TestNgramSpecDecode:
     @pytest.mark.slow
-    @pytest.mark.parametrize("prompt", PROMPTS)
+    @pytest.mark.parametrize("prompt", GOLDEN_MLX)
     def test_single_stream_lossless(self, sd_engine, prompt):
-        """Greedy n-gram SD must reproduce plain greedy decoding token-for-token.
-
-        N-gram drafts may be rejected for natural prompts (no repeated pattern),
-        so unlike the draft-model test we do not require full acceptance here —
-        losslessness is the invariant. Acceptance is proven separately on a
-        repetitive prompt below.
-        """
         token_ids = _greedy(sd_engine, [prompt], MAX_TOKENS)[prompt]
 
         expected = GOLDEN_MLX[prompt]

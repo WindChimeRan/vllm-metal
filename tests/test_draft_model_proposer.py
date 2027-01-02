@@ -452,12 +452,13 @@ def test_short_prefill_leaves_lookahead_while_long_request_continues() -> None:
     short = ctx.request_states["short"]
     short.generated_tokens = 1
     short.sampling_params.max_tokens = 3
+    ctx.request_states["long"].sampling_params._bad_words_token_ids = [[5, 6]]
 
     drafts = proposer.propose(ctx)
 
     assert drafts is not None
     assert drafts.req_ids == ["short", "long"]
-    assert drafts.draft_token_ids == [[3], [5, 6, 7]]
+    assert drafts.draft_token_ids == [[3], [5, 0, 7]]
     assert model.input_lens == [10, 1, 1]
 
 

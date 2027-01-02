@@ -81,10 +81,6 @@ def _gemma4_mtp_speculative_config() -> SimpleNamespace:
     )
 
 
-def _engine_key() -> mx.array:
-    return mx.random.key(11)
-
-
 def _segment(req_id: str, start_row: int, drafts: list[int]) -> PagedDecodeSegment:
     return PagedDecodeSegment(
         req_id=req_id,
@@ -246,7 +242,7 @@ class TestSpecDecodePolicy:
     def test_sampled_scheduled_tokens_are_accepted(self, grammar) -> None:
         state = _request_state(0.7)
         state.sampling_params.structured_outputs = grammar
-        controller = SpeculativeDecodeController(_engine_key)
+        controller = SpeculativeDecodeController()
         assert controller.draft_limit(state, [1], 2) == 2
         controller.validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, 8]}),
@@ -484,7 +480,7 @@ class TestVerifySpecDecode:
         logits = mx.tile(rows, (requests, 1))[None]
         segments = [_segment(f"r{i}", 2 * i, [0]) for i in range(requests)]
 
-        output, _ = SpeculativeDecodeController(_engine_key).verify(
+        output, _ = SpeculativeDecodeController().verify(
             logits,
             [(segment.req_id, _request_state(1.0)) for segment in segments],
             segments,
@@ -524,19 +520,15 @@ class TestVerifySpecDecode:
         if min_tokens:
             logits[0, 3:, 0] = 100.0
 
-        def unexpected_key() -> mx.array:
-            pytest.fail("seeded draw consumed an engine key")
-
         undrafted = [
             SamplingBatch.from_requests(
                 mx.array(logits[0, 3 + i : 4 + i]),
                 [RequestState([1] * (5 + i), 0, params)],
-                next_native_rng_key=unexpected_key,
             ).tokens.item()
             for i in range(3)
         ]
         first, second, plain = mx.argmax(logits[0, :3], axis=-1).tolist()
-        output, _ = SpeculativeDecodeController(unexpected_key).verify(
+        output, _ = SpeculativeDecodeController().verify(
             logits,
             [
                 ("greedy", _request_state()),
@@ -576,23 +568,35 @@ class TestVerifySpecDecode:
         )
         params._bad_words_token_ids = [[1, 2, 0]]
         state = RequestState([0, 1], 1, params, generated_tokens=1)
-        controller = SpeculativeDecodeController(logprobs_mode="processed_logits")
+        controller = SpeculativeDecodeController()
         assert controller.draft_limit(state, [1], 2) == 2
         logits = mx.array([[[6.0, 4.0, 5.0]] * 3])
 
         # The word spans the committed 1 and draft 2. Its mask forces a correction.
         tokens, scores = controller.verify(
-            logits, [("r", state)], [_segment("r", 0, [2, 1])]
+            logits,
+            [("r", state)],
+            [_segment("r", 0, [2, 1])],
+            logprobs_mode="processed_logits",
         )
         assert tokens == [[2, 2]]
-        assert scores.logprobs[:2, 1:].tolist() == [[3, 1.25, 5], [-mx.inf, 1.25, 1.75]]
+        assert scores[0].logprobs[:, 1:].tolist() == [
+            [3, 1.25, 5],
+            [-mx.inf, 1.25, 1.75],
+        ]
 
         state.token_ids.extend(tokens[0])
         tokens, scores = controller.verify(
-            logits, [("r", state)], [_segment("r", 0, [0])]
+            logits,
+            [("r", state)],
+            [_segment("r", 0, [0])],
+            logprobs_mode="processed_logits",
         )
         assert tokens == [[0, 0]]
-        assert scores.logprobs[:, 1:].tolist() == [[3, 1.25, 1.25], [2.25, 1.25, 1.25]]
+        assert scores[0].logprobs[:, 1:].tolist() == [
+            [3, 1.25, 1.25],
+            [2.25, 1.25, 1.25],
+        ]
 
     def test_stateless_constraints_apply_to_draft_and_bonus_rows(self) -> None:
         state = _request_state()
@@ -640,7 +644,7 @@ class TestVerifySpecDecode:
         logits = _logits([7, 9])
         logits[0, :, 5] = 20.0
 
-        output, _ = SpeculativeDecodeController(_engine_key).verify(
+        output, _ = SpeculativeDecodeController().verify(
             logits, [("r0", state)], [_segment("r0", 0, [7])]
         )
         assert output == [[7, 9]]

@@ -7,7 +7,6 @@ import pytest
 import torch
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 
-from tests.stub_runner import make_stub_runner
 from vllm_metal.v1 import sampling_batch
 from vllm_metal.v1.model_runner import (
     RequestState,
@@ -36,7 +35,6 @@ def test_sampling_returns_filtered_scores(options, expected) -> None:
         mx.array([[2.0, 1.0, 0.0]]),
         [RequestState([1], 1, params)],
         logprobs_mode="processed_logits",
-        next_native_rng_key=lambda: mx.random.key(7),
     )
     assert result.logprobs is not None
     assert result.logprobs.logprobs[0, 1:].tolist() == expected
@@ -54,24 +52,6 @@ class TestSampling:
 
         assert result.token_ids == []
         assert result.logprobs is None
-
-    @pytest.mark.parametrize("has_final", [False, True])
-    def test_intermediate_prefill_does_not_advance_rng(self, has_final) -> None:
-        final = RequestState([2, 3], 2, SamplingParams(temperature=0.7, top_k=1))
-        requests = [None, final if has_final else None]
-        runner = make_stub_runner()
-
-        result = sampling_batch.sample_prefill_tokens(
-            10.0 * mx.eye(4)[None],
-            requests,
-            cu_seqlens=[0, 2, 4],
-            num_decode=0,
-            next_native_rng_key=runner._next_native_sample_key,
-        )
-
-        assert result.token_ids == [0, 3 if has_final else 0]
-        assert result.logprobs is None
-        assert runner._native_sampling_step == int(has_final)
 
     @pytest.mark.parametrize("selective_logits", [False, True])
     @pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "processed_logprobs"])

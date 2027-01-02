@@ -253,7 +253,8 @@ array gumbel_sample_primitive_fn(
 using PenaltyWindow =
     std::tuple<std::optional<array>, float, float, float, std::vector<int>>;
 array sampling_penalties_primitive_fn(
-    const array& logits, const std::vector<PenaltyWindow>& windows);
+    const array& logits, const std::vector<PenaltyWindow>& windows,
+    const std::optional<array>& prefix);
 array sampling_filter_primitive_fn(
     const array& logits, const array& temperatures, const array& top_k,
     const array& top_p, const array& min_p);
