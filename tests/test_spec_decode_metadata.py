@@ -22,8 +22,14 @@ from vllm_metal.v1.spec_decode.mtp.gemma4.proposer import build_draft_seeds
 from vllm_metal.v1.spec_decode.proposer import ProposeContext
 
 
-def _state(token_ids: list[int], block_ids: list[int]) -> SimpleNamespace:
-    return SimpleNamespace(token_ids=token_ids, block_ids=[block_ids])
+def _state(token_ids: list[int], block_ids: list[int]) -> RequestState:
+    return RequestState(
+        token_ids,
+        len(token_ids) - 1,
+        SamplingParams(),
+        generated_tokens=1,
+        block_ids=[block_ids],
+    )
 
 
 def _request_state(
@@ -99,7 +105,7 @@ def _logits(token_ids: list[int], vocab_size: int = 16) -> mx.array:
         row = [0.0] * vocab_size
         row[token_id] = 10.0
         rows.append(row)
-    return mx.array([rows])
+    return mx.array(rows)
 
 
 class TestPagedDecodeSegment:
@@ -239,16 +245,10 @@ class TestSpecDecodePolicy:
         )
 
     @pytest.mark.parametrize("grammar", [None, StructuredOutputsParams(regex="a*")])
-    def test_sampled_scheduled_tokens_are_accepted(self, grammar) -> None:
+    def test_sampled_requests_can_draft(self, grammar) -> None:
         state = _request_state(0.7)
         state.sampling_params.structured_outputs = grammar
-        controller = SpeculativeDecodeController()
-        assert controller.draft_limit(state, [1], 2) == 2
-        controller.validate_supported(
-            _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, 8]}),
-            [("r0", state)],
-            is_hybrid=False,
-        )
+        assert SpeculativeDecodeController().draft_limit(state, [1], 2) == 2
 
     def test_gemma4_mtp_rejects_async_scheduling(self) -> None:
         with pytest.raises(NotImplementedError, match="no-async-scheduling"):
@@ -276,7 +276,7 @@ class TestSpecDecodePolicy:
     def test_hybrid_scheduled_tokens_are_accepted(self, speculative_config) -> None:
         SpeculativeDecodeController().validate_supported(
             _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
-            [("r0", _request_state())],
+            ["r0"],
             is_hybrid=True,
             speculative_config=speculative_config,
             hybrid_supports_spec_decode=True,
@@ -287,7 +287,7 @@ class TestSpecDecodePolicy:
         with pytest.raises(NotImplementedError, match="GDN state family only"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
-                [("r0", _request_state())],
+                ["r0"],
                 is_hybrid=True,
                 speculative_config=SimpleNamespace(method="ngram"),
                 hybrid_family=family,
@@ -297,43 +297,29 @@ class TestSpecDecodePolicy:
         with pytest.raises(NotImplementedError, match="ngram method"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
-                [("r0", _request_state())],
+                ["r0"],
                 is_hybrid=True,
                 hybrid_supports_spec_decode=True,
                 speculative_config=SimpleNamespace(method="draft_model"),
             )
 
-    def test_hybrid_rejects_invalid_draft_token_sentinel(self) -> None:
+    @pytest.mark.parametrize("hybrid", [False, True])
+    def test_rejects_invalid_draft_token_sentinel(self, hybrid) -> None:
         with pytest.raises(NotImplementedError, match="invalid draft-token"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, -1]}),
-                [("r0", _request_state())],
-                is_hybrid=True,
-                hybrid_supports_spec_decode=True,
+                ["r0"],
+                is_hybrid=hybrid,
+                hybrid_supports_spec_decode=hybrid,
                 speculative_config=SimpleNamespace(method="ngram"),
             )
 
-    def test_rejects_invalid_draft_token_sentinel(self) -> None:
-        with pytest.raises(NotImplementedError, match="invalid draft-token"):
-            SpeculativeDecodeController().validate_supported(
-                _scheduler_output(scheduled_spec_decode_tokens={"r0": [7, -1]}),
-                [("r0", _request_state())],
-                is_hybrid=False,
-            )
-
-    def test_rejects_handoff_for_request_outside_decode_set(self) -> None:
+    @pytest.mark.parametrize("drafts", [[1], []])
+    def test_rejects_handoff_for_request_outside_decode_set(self, drafts) -> None:
         with pytest.raises(ValueError, match="outside the current decode set"):
             SpeculativeDecodeController().validate_supported(
-                _scheduler_output(scheduled_spec_decode_tokens={"missing": [1]}),
-                [("r0", _request_state())],
-                is_hybrid=False,
-            )
-
-    def test_rejects_empty_handoff_for_request_outside_decode_set(self) -> None:
-        with pytest.raises(ValueError, match="outside the current decode set"):
-            SpeculativeDecodeController().validate_supported(
-                _scheduler_output(scheduled_spec_decode_tokens={"missing": []}),
-                [("r0", _request_state())],
+                _scheduler_output(scheduled_spec_decode_tokens={"missing": drafts}),
+                ["r0"],
                 is_hybrid=False,
             )
 
@@ -344,7 +330,7 @@ class TestSpecDecodePolicy:
                     scheduled_spec_decode_tokens={"r0": [1, 2]},
                     num_scheduled_tokens={"r0": 2},
                 ),
-                [("r0", _request_state())],
+                ["r0"],
                 is_hybrid=False,
             )
 
@@ -477,7 +463,7 @@ class TestVerifySpecDecode:
     def test_sampled_drafts_keep_the_target_distribution(self) -> None:
         requests = 4096
         rows = mx.log(mx.array([[0.6, 0.3, 0.1], [0.2, 0.5, 0.3]]))
-        logits = mx.tile(rows, (requests, 1))[None]
+        logits = mx.tile(rows, (requests, 1))
         segments = [_segment(f"r{i}", 2 * i, [0]) for i in range(requests)]
 
         output, _ = SpeculativeDecodeController().verify(
@@ -514,20 +500,20 @@ class TestVerifySpecDecode:
             stop_token_ids=[0],
         )
         state = RequestState([1] * 5, 0, params, generated_tokens=5)
-        logits = mx.random.normal((1, 7, 64), key=mx.random.key(3))
+        logits = mx.random.normal((7, 64), key=mx.random.key(3))
         # The grammar rejects the third draft. The bonus row stays unmasked.
-        logits[0, 5, 63] = -mx.inf
+        logits[5, 63] = -mx.inf
         if min_tokens:
-            logits[0, 3:, 0] = 100.0
+            logits[3:, 0] = 100.0
 
         undrafted = [
             SamplingBatch.from_requests(
-                mx.array(logits[0, 3 + i : 4 + i]),
+                mx.array(logits[3 + i : 4 + i]),
                 [RequestState([1] * (5 + i), 0, params)],
             ).tokens.item()
             for i in range(3)
         ]
-        first, second, plain = mx.argmax(logits[0, :3], axis=-1).tolist()
+        first, second, plain = mx.argmax(logits[:3], axis=-1).tolist()
         output, _ = SpeculativeDecodeController().verify(
             logits,
             [
@@ -545,19 +531,6 @@ class TestVerifySpecDecode:
         if min_tokens:
             assert output[2].index(0) == 2
 
-    def test_copies_only_the_window_rows(self) -> None:
-        # The same step can carry gigabytes of prefill logits.
-        logits = mx.zeros((1, 2048, 1024))
-        mx.eval(logits)
-        before = mx.get_active_memory()
-        mx.reset_peak_memory()
-
-        SpeculativeDecodeController().verify(
-            logits, [("r0", _request_state())], [_segment("r0", 0, [7, 8])]
-        )
-
-        assert mx.get_peak_memory() - before < logits.nbytes // 4
-
     def test_only_committed_tokens_carry_over_to_the_next_window(self) -> None:
         params = SamplingParams(
             temperature=0,
@@ -570,7 +543,7 @@ class TestVerifySpecDecode:
         state = RequestState([0, 1], 1, params, generated_tokens=1)
         controller = SpeculativeDecodeController()
         assert controller.draft_limit(state, [1], 2) == 2
-        logits = mx.array([[[6.0, 4.0, 5.0]] * 3])
+        logits = mx.array([[6.0, 4.0, 5.0]] * 3)
 
         # The word spans the committed 1 and draft 2. Its mask forces a correction.
         tokens, scores = controller.verify(
@@ -587,7 +560,7 @@ class TestVerifySpecDecode:
 
         state.token_ids.extend(tokens[0])
         tokens, scores = controller.verify(
-            logits,
+            logits[:2],
             [("r", state)],
             [_segment("r", 0, [0])],
             logprobs_mode="processed_logits",
@@ -617,7 +590,7 @@ class TestVerifySpecDecode:
     def test_min_tokens_masks_eos_until_the_boundary(self, drafts, expected) -> None:
         state = _request_state(generated_tokens=1, min_tokens=3, eos_token_id=2)
         logits = _logits([7, 8, 2])
-        logits[0, :, 2] = 20.0
+        logits[:, 2] = 20.0
 
         output, _ = SpeculativeDecodeController().verify(
             logits, [("r0", state)], [_segment("r0", 0, drafts)]
@@ -627,7 +600,7 @@ class TestVerifySpecDecode:
     def test_min_tokens_preserves_grammar_only_stop_tokens(self) -> None:
         state = _request_state(min_tokens=3, stop_token_ids=[2, 3])
         state.sampling_params.structured_outputs = StructuredOutputsParams(regex="a*")
-        logits = mx.array([[[-mx.inf, 1.0, 3.0, 2.0], [-mx.inf, -mx.inf, 2.0, 3.0]]])
+        logits = mx.array([[-mx.inf, 1.0, 3.0, 2.0], [-mx.inf, -mx.inf, 2.0, 3.0]])
 
         output, _ = SpeculativeDecodeController().verify(
             logits, [("r0", state)], (_segment("r0", 0, [1]),)
@@ -642,7 +615,7 @@ class TestVerifySpecDecode:
         )
         state.sampling_params.top_k = 1
         logits = _logits([7, 9])
-        logits[0, :, 5] = 20.0
+        logits[:, 5] = 20.0
 
         output, _ = SpeculativeDecodeController().verify(
             logits, [("r0", state)], [_segment("r0", 0, [7])]

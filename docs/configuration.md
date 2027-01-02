@@ -71,15 +71,15 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 MLX suppresses stop tokens until `min_tokens`, including during speculative
 verification. If a grammar allows only stop tokens, they remain available.
 
-The MLX backend uses one sampler for all generation requests. Grammar steps
-run synchronously. Other single-token decode steps can overlap the next forward
+MLX uses one sampler for autoregressive generation. Grammar steps run
+synchronously. Other single-token decode steps can overlap the next forward
 pass even when a request uses penalties or asks for logprobs.
 
 MLX and MPS use the request seed and sequence position for sampling.
 On MLX, upgrading can change the generated text even with the same seed.
 Without a seed, MLX picks one on admission and keeps it across preemption.
-Batch shape can change model logits. Metal supports FP32 Gumbel sampling
-and rejects `--use-fp64-gumbel` for text generation.
+Batch shape can change model logits. Autoregressive generation uses FP32
+Gumbel sampling and rejects `--use-fp64-gumbel`.
 
 For structured outputs on MLX, `raw_logprobs` and `raw_logits` describe the
 distribution before the grammar mask. Use `processed_logprobs` or

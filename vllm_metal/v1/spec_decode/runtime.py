@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -16,7 +16,6 @@ from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
-    from vllm.sampling_params import SamplingParams
 
     from vllm_metal.v1.model_runner import RequestState
     from vllm_metal.v1.spec_decode.proposer import ProposeContext
@@ -28,16 +27,6 @@ def is_supported_hybrid_spec_method(
     if speculative_config is None:
         return False
     return speculative_config.method == "ngram" or is_qwen_mtp(speculative_config)
-
-
-class _PagedDecodeStateLike(Protocol):
-    token_ids: Sequence[int]
-    block_ids: Sequence[Sequence[int]]
-
-
-class _SpecDecodeRequestStateLike(Protocol):
-    sampling_params: SamplingParams
-    generated_tokens: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +83,7 @@ class SpeculativeDecodeController:
     def validate_supported(
         self,
         scheduler_output: SchedulerOutput,
-        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+        decode_req_ids: Iterable[str],
         *,
         is_hybrid: bool,
         use_async_scheduling: bool = False,
@@ -130,7 +119,7 @@ class SpeculativeDecodeController:
                     "validated on hybrid GDN targets yet)."
                 )
 
-        unexpected = spec_tokens.keys() - {req_id for req_id, _ in decode_reqs}
+        unexpected = spec_tokens.keys() - decode_req_ids
         if unexpected:
             raise ValueError(
                 "Speculative decode scheduler handoff referenced requests "
@@ -157,7 +146,7 @@ class SpeculativeDecodeController:
 
     def build_decode_segments(
         self,
-        decode_reqs: Sequence[tuple[str, _PagedDecodeStateLike]],
+        decode_reqs: Sequence[tuple[str, RequestState]],
         scheduled_spec_decode_tokens: Mapping[str, Sequence[int]] | None,
         paged_request_seq_lens: Mapping[str, int],
     ) -> tuple[PagedDecodeSegment, ...]:
@@ -197,20 +186,12 @@ class SpeculativeDecodeController:
         raw_logits: mx.array | None = None,
         logprobs_mode: str = "raw_logprobs",
     ) -> VerifiedDecode:
-        """Sample the packed decode prefix, including one row per undrafted request."""
-        end = 0
-        for (req_id, _), segment in zip(decode_reqs, decode_segments, strict=True):
-            if req_id != segment.req_id or segment.start_row != end:
-                raise ValueError(
-                    "Verification windows must follow packed request order"
-                )
-            end += segment.num_query_tokens
-
+        """Each packed window emits its matching prefix and one target token."""
         result = SamplingBatch.from_requests(
-            logits[0, :end],
+            logits,
             [state for _, state in decode_reqs],
             drafts=[segment.draft_token_ids for segment in decode_segments],
-            raw_logits=raw_logits[0, :end] if raw_logits is not None else None,
+            raw_logits=raw_logits,
             logprobs_mode=logprobs_mode,
         ).resolve()
         sampled = []
@@ -229,7 +210,7 @@ class SpeculativeDecodeController:
 
     def draft_limit(
         self,
-        state: _SpecDecodeRequestStateLike,
+        state: RequestState,
         sampled_ids: Sequence[int],
         limit: int,
     ) -> int:

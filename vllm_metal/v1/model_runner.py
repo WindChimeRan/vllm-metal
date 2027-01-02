@@ -11,7 +11,7 @@ Key contracts:
 - Outputs align with scheduler expectations for paged prefill and decode.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
@@ -356,7 +356,6 @@ class _PagedForwardState(NamedTuple):
     target_hidden_states: mx.array | None
     cu_seqlens: list[int]
     decode_segments: tuple[PagedDecodeSegment, ...]
-    num_decode_tokens: int
     # Boundaries in ``logits``; equals ``cu_seqlens`` unless the forward
     # projected only the sampled rows.
     logits_cu_seqlens: list[int]
@@ -369,6 +368,10 @@ class _PagedForwardState(NamedTuple):
     target_aux_hidden_states: tuple[mx.array, ...] = ()
     # Intermediate-only prefill skips sampling even if the head ran.
     intermediate_only: bool = False
+
+    @property
+    def num_decode_tokens(self) -> int:
+        return self.logits_cu_seqlens[len(self.decode_reqs)]
 
 
 class MetalModelRunner:
@@ -398,11 +401,15 @@ class MetalModelRunner:
 
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        is_diffusion = self.model_config.is_diffusion
         if (
             self.model_config.use_fp64_gumbel
             and self.model_config.runner_type == "generate"
+            and not is_diffusion
         ):
-            raise NotImplementedError("--use-fp64-gumbel is not supported on MLX.")
+            raise NotImplementedError(
+                "--use-fp64-gumbel is not supported for autoregressive generation on MLX."
+            )
         self._masked_token_ids = frozenset(self.model_config.masked_token_ids or ())
         self.cache_config = vllm_config.cache_config
         self.scheduler_config = vllm_config.scheduler_config
@@ -429,9 +436,7 @@ class MetalModelRunner:
         self._drafter: MetalProposer | None = None
         # Block-diffusion LMs run their own step protocol (v1/diffusion.py).
         self._diffusion: DiffusionGemmaRuntime | None = (
-            DiffusionGemmaRuntime(self)
-            if getattr(self.model_config, "is_diffusion", False)
-            else None
+            DiffusionGemmaRuntime(self) if is_diffusion else None
         )
         self._aux_capture: TargetAuxCapture | None = None
         # Cache planning needs the draft shape before weights load.
@@ -503,8 +508,7 @@ class MetalModelRunner:
         self._pp_model: PipelinedModel | None = None
 
         self._structured_output_applier = MetalStructuredOutputApplier(
-            mask_stride=vllm_config.num_speculative_tokens
-            + (0 if self.model_config.is_diffusion else 1)
+            mask_stride=vllm_config.num_speculative_tokens + (0 if is_diffusion else 1)
         )
 
         # Per-request prompt-logprobs accumulation across prefill chunks
@@ -1437,7 +1441,6 @@ class MetalModelRunner:
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
             for state_cache in hybrid_runtime.state_caches:
                 state_cache.spec_verify_stash = None
-        num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
         # prompt_len=None marks an intermediate prefill chunk; only final
@@ -1723,7 +1726,6 @@ class MetalModelRunner:
             cu_seqlens=cu_seqlens,
             logits_cu_seqlens=logits_layout.cu_seqlens,
             decode_segments=decode_segments,
-            num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas=mm_prefill_deltas,
             mm_forward=use_mm_forward,
             intermediate_only=intermediate_only,
@@ -1812,9 +1814,6 @@ class MetalModelRunner:
         num_decode_segments = len(decode_segments)
         assert len(logits_cu_seqlens) == num_decode_segments + len(prefill_reqs) + 1
         mm_prefill_deltas = paged_state.mm_prefill_deltas
-        has_scheduled_drafts = any(
-            segment.draft_token_ids for segment in decode_segments
-        )
         self._draft_token_ids = None
 
         if pooling_hidden_states is not None:
@@ -1870,13 +1869,16 @@ class MetalModelRunner:
             if masked is not logits:
                 raw_logits, logits = logits, masked
 
-        if has_scheduled_drafts:
+        decode_end = paged_state.num_decode_tokens
+        if decode_end > num_decode_segments:
             decode_token_ids, decode_logprobs = self._spec_decode_controller.verify(
-                logits,
+                logits[0, :decode_end],
                 decode_reqs,
                 decode_segments,
                 logprobs_mode=mode,
-                raw_logits=raw_logits,
+                raw_logits=raw_logits[0, :decode_end]
+                if raw_logits is not None
+                else None,
             )
         else:
             decode_result = sample_decode_tokens(
@@ -2153,20 +2155,13 @@ class MetalModelRunner:
             raise RuntimeError("Paged attention runtime is not initialized.")
         self._run_vision_encoders(scheduled_encoder_inputs)
 
-    def _spec_decode_preflight_reqs(
-        self,
-        scheduler_output: SchedulerOutput,
-    ) -> tuple[tuple[str, RequestState], ...]:
-        """Return current decode requests without mutating runner state."""
+    def _decode_request_ids(self, scheduler_output: SchedulerOutput) -> Iterator[str]:
         if self._paged_attention_runtime is None:
-            return ()
-
-        decode_reqs: list[tuple[str, RequestState]] = []
+            return
         for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
             state = self._request_states.get(req_id)
             if state is not None and state.generated_tokens > 0:
-                decode_reqs.append((req_id, state))
-        return tuple(decode_reqs)
+                yield req_id
 
     def _validate_spec_decode_supported(
         self,
@@ -2174,7 +2169,7 @@ class MetalModelRunner:
     ) -> None:
         self._spec_decode_controller.validate_supported(
             scheduler_output,
-            self._spec_decode_preflight_reqs(scheduler_output),
+            self._decode_request_ids(scheduler_output),
             is_hybrid=self.is_hybrid,
             use_async_scheduling=self.use_async_scheduling,
             speculative_config=self.vllm_config.speculative_config,

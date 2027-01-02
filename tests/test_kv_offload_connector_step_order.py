@@ -112,7 +112,6 @@ def _pipelined_decode_step(runner, spy_group, tag: str, *, sync_loads=False):
         cu_seqlens=[0, 1],
         logits_cu_seqlens=[0, 1],
         decode_segments=(),
-        num_decode_tokens=1,
         mm_prefill_deltas={},
     )
     runner._decode_pipeline.begin_step(
@@ -395,7 +394,6 @@ def test_pipelined_step_without_connector_carries_no_connector_output(
         cu_seqlens=[0, 1],
         logits_cu_seqlens=[0, 1],
         decode_segments=(),
-        num_decode_tokens=1,
         mm_prefill_deltas={},
     )
     runner._decode_pipeline.begin_step(

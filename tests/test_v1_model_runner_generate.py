@@ -269,10 +269,16 @@ class TestV1MetalModelRunnerGenerate:
         assert masked.tolist() == [[[0, 1, 2, -mx.inf], [4, 5, 6, -mx.inf]]]
         assert logits.tolist() == masked.tolist()
 
-    def test_rejects_fp64_gumbel(self, runner_config) -> None:
+    def test_only_autoregressive_generation_rejects_fp64_gumbel(
+        self, runner_config, monkeypatch
+    ) -> None:
         runner_config.model_config.use_fp64_gumbel = True
         with pytest.raises(NotImplementedError, match="--use-fp64-gumbel"):
             mr.MetalModelRunner(runner_config)
+
+        runner_config.model_config.is_diffusion = True
+        monkeypatch.setattr(mr, "DiffusionGemmaRuntime", Mock())
+        mr.MetalModelRunner(runner_config)
 
     def test_warm_up_propagates_dummy_forward_failure(self) -> None:
         runner = self._make_runner()
@@ -509,7 +515,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             runner._paged_request_seq_lens,
         )
         ends = [0, *(s.start_row + s.num_query_tokens for s in decode_segments)]
-        num_decode_tokens = ends[-1]
         for req in final_prefills:
             idx = batch.add_output(req.req_id, [])
             batch.paged_prefill_entries.append(
@@ -526,7 +531,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             cu_seqlens=ends,
             logits_cu_seqlens=ends,
             decode_segments=decode_segments,
-            num_decode_tokens=num_decode_tokens,
             mm_prefill_deltas={},
         )
 
@@ -1158,7 +1162,6 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             cu_seqlens=[0, 2],
             logits_cu_seqlens=[0, 2],
             decode_segments=(),
-            num_decode_tokens=0,
             mm_prefill_deltas={},
         )
 
@@ -1238,6 +1241,24 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
         assert output.logprobs.slice_request(1).logprob_token_ids[:, 0].tolist() == [4]
         assert draft.token_ids == [1, 6, 7, 9]
         assert plain.token_ids == [2, 3, 4]
+
+    def test_verification_does_not_copy_prefill_logits(self) -> None:
+        runner = self._make_runner()
+        prefill = mr.PrefillRequest("p", [1] * 2048, [[1]], 2048, 0, None)
+        admit_prefill_request(runner, prefill)
+        logits = mx.zeros((1, 3 + 2048, 1024))
+        self._install_paged_state(
+            runner,
+            [("d", self._make_state([1, 2]))],
+            logits,
+            self._make_scheduler_output({"d": 3, "p": 2048}, {"d": [0, 0]}),
+            final_prefills=(prefill,),
+        )
+        mx.eval(logits)
+        before = mx.get_active_memory()
+        mx.reset_peak_memory()
+        assert runner.sample_tokens(None).sampled_token_ids == [[0], [0, 0, 0]]
+        assert mx.get_peak_memory() - before < logits.nbytes // 4
 
     def test_mixed_decode_applies_grammar_before_min_tokens(self) -> None:
         runner = self._make_runner()
@@ -3192,7 +3213,6 @@ class TestDeferredDecodeSampleThreading:
             decode_segments=runner._spec_decode_controller.build_decode_segments(
                 decode_reqs, {}, runner._paged_request_seq_lens
             ),
-            num_decode_tokens=len(decode_reqs),
             mm_prefill_deltas={},
         )
 
@@ -3942,7 +3962,6 @@ class TestIntermediateBodyOnlyForward:
             cu_seqlens=[0, 2],
             logits_cu_seqlens=[0, 2],
             decode_segments=(),
-            num_decode_tokens=len(decode_reqs),
             mm_prefill_deltas={},
             intermediate_only=True,
         )
@@ -4043,7 +4062,6 @@ def test_intermediate_prefill_reaches_drafter_without_sampling(has_final_prefill
         cu_seqlens=boundaries,
         logits_cu_seqlens=boundaries,
         decode_segments=(),
-        num_decode_tokens=0,
         mm_prefill_deltas={},
     )
 
@@ -4091,7 +4109,6 @@ def test_sampling_masks_preserve_prompt_logprobs(min_tokens):
         cu_seqlens=[0, 2],
         logits_cu_seqlens=[0, 2],
         decode_segments=(),
-        num_decode_tokens=0,
         mm_prefill_deltas={},
     )
 

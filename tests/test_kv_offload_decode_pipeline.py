@@ -67,7 +67,6 @@ def _paged_state(decode_reqs, scheduler_output) -> mr._PagedForwardState:
         # packed ones (#590).
         logits_cu_seqlens=list(range(len(decode_reqs) + 1)),
         decode_segments=(),
-        num_decode_tokens=len(decode_reqs),
         mm_prefill_deltas={},
     )
 

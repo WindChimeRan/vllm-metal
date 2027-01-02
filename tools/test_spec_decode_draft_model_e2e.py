@@ -135,7 +135,7 @@ class TestDraftModelSpecDecode:
                 stats["accepted"] += accepted
                 if accepted >= len(drafts):
                     continue
-                row_logits = logits[0, segment.start_row + accepted, :]
+                row_logits = logits[segment.start_row + accepted]
                 target_token = int(mx.argmax(row_logits))
                 draft_token = int(drafts[accepted])
                 if not _is_numerical_tie(row_logits, draft_token, target_token):
