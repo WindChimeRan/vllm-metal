@@ -11,6 +11,7 @@ import pytest
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 
+from vllm_metal.v1.model_runner import RequestState
 from vllm_metal.v1.sampling_batch import SamplingBatch
 from vllm_metal.v1.spec_decode import (
     PagedDecodeSegment,
@@ -33,7 +34,7 @@ def _request_state(
     stop_token_ids: list[int] | None = None,
     min_tokens: int = 0,
     eos_token_id: int | None = None,
-) -> SimpleNamespace:
+) -> RequestState:
     params = SamplingParams(
         temperature=temperature,
         max_tokens=max_tokens,
@@ -42,7 +43,9 @@ def _request_state(
     )
     if eos_token_id is not None:
         params.update_from_generation_config({}, eos_token_id=eos_token_id)
-    return SimpleNamespace(sampling_params=params, generated_tokens=generated_tokens)
+    return RequestState(
+        [1] * generated_tokens, 0, params, generated_tokens=generated_tokens
+    )
 
 
 def _scheduler_output(
@@ -193,21 +196,6 @@ class TestSpecDecodePolicy:
     ) -> None:
         state = _request_state(generated_tokens=4, max_tokens=max_tokens)
         assert SpeculativeDecodeController().draft_limit(state, [1], 3) == expected
-
-    @pytest.mark.parametrize(
-        "options",
-        [{"presence_penalty": 0.3}, {"logprobs": 0}, {"logprob_token_ids": [0, 3]}],
-    )
-    def test_history_and_scores_disable_drafting(self, options) -> None:
-        state = SimpleNamespace(
-            sampling_params=SamplingParams(**options), generated_tokens=1
-        )
-        controller = SpeculativeDecodeController(_engine_key)
-        assert controller.draft_limit(state, [1], 3) == 0
-        with pytest.raises(NotImplementedError, match="Speculative verification"):
-            controller.verify(
-                _logits([7, 9]), [("r0", state)], [_segment("r0", 0, [7])]
-            )
 
     @pytest.mark.parametrize("generated", [1, 2])
     def test_min_tokens_never_delays_drafting(self, generated) -> None:
@@ -482,43 +470,13 @@ class TestGemma4MTPDraftSeeds:
 
 
 class TestVerifySpecDecode:
-    def test_accepts_all_drafts_and_emits_bonus_token(self) -> None:
-        segment = PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7, 8),
-            start_row=0,
-            num_query_tokens=3,
-            draft_token_ids=(7, 8),
-            cache_start_pos=1,
-            block_ids=((0,),),
+    def test_correction_does_not_discard_the_next_requests_bonus(self) -> None:
+        output, _ = SpeculativeDecodeController().verify(
+            _logits([7, 5, 9, 7, 8, 9]),
+            [("a", _request_state()), ("b", _request_state())],
+            [_segment("a", 0, [7, 8]), _segment("b", 3, [7, 8])],
         )
-
-        output = SpeculativeDecodeController().verify(
-            _logits([7, 8, 9]),
-            [("r0", _request_state())],
-            (segment,),
-        )
-
-        assert output == [[7, 8, 9]]
-
-    def test_rejects_first_mismatched_draft_and_stops_before_bonus(self) -> None:
-        segment = PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7, 8),
-            start_row=0,
-            num_query_tokens=3,
-            draft_token_ids=(7, 8),
-            cache_start_pos=1,
-            block_ids=((0,),),
-        )
-
-        output = SpeculativeDecodeController().verify(
-            _logits([7, 5, 9]),
-            [("r0", _request_state())],
-            (segment,),
-        )
-
-        assert output == [[7, 5]]
+        assert output == [[7, 5], [7, 8, 9]]
 
     def test_sampled_drafts_keep_the_target_distribution(self) -> None:
         requests = 4096
@@ -526,7 +484,7 @@ class TestVerifySpecDecode:
         logits = mx.tile(rows, (requests, 1))[None]
         segments = [_segment(f"r{i}", 2 * i, [0]) for i in range(requests)]
 
-        output = SpeculativeDecodeController(_engine_key).verify(
+        output, _ = SpeculativeDecodeController(_engine_key).verify(
             logits,
             [(segment.req_id, _request_state(1.0)) for segment in segments],
             segments,
@@ -546,10 +504,9 @@ class TestVerifySpecDecode:
                     prob, abs=0.04
                 )
 
-    @pytest.mark.parametrize("greedy_row", [0, 1], ids=["row-between", "row-before"])
     @pytest.mark.parametrize("min_tokens", [0, 7])
     def test_seeded_drafts_emit_the_tokens_of_undrafted_decode(
-        self, greedy_row: int, min_tokens: int
+        self, min_tokens: int
     ) -> None:
         params = SamplingParams(
             temperature=0.8,
@@ -560,7 +517,7 @@ class TestVerifySpecDecode:
             min_tokens=min_tokens,
             stop_token_ids=[0],
         )
-        state = SimpleNamespace(sampling_params=params, generated_tokens=5)
+        state = RequestState([1] * 5, 0, params, generated_tokens=5)
         logits = mx.random.normal((1, 7, 64), key=mx.random.key(3))
         # The grammar rejects the third draft. The bonus row stays unmasked.
         logits[0, 5, 63] = -mx.inf
@@ -571,33 +528,30 @@ class TestVerifySpecDecode:
             pytest.fail("seeded draw consumed an engine key")
 
         undrafted = [
-            SamplingBatch.sample(
+            SamplingBatch.from_requests(
                 mx.array(logits[0, 3 + i : 4 + i]),
-                [params],
+                [RequestState([1] * (5 + i), 0, params)],
                 next_native_rng_key=unexpected_key,
-                output_lengths=[5 + i],
-            )[0].item()
+            ).tokens.item()
             for i in range(3)
         ]
-        greedy = mx.argmax(logits[0, greedy_row : greedy_row + 2], axis=-1).tolist()
-        greedy_state = _request_state()
-        greedy_state.sampling_params.structured_outputs = StructuredOutputsParams(
-            regex="a*"
-        )
-
-        # The remaining row belongs to an undrafted request.
-        output = SpeculativeDecodeController(unexpected_key).verify(
+        first, second, plain = mx.argmax(logits[0, :3], axis=-1).tolist()
+        output, _ = SpeculativeDecodeController(unexpected_key).verify(
             logits,
-            [("greedy", greedy_state), ("seeded", state)],
             [
-                _segment("greedy", greedy_row, [greedy[0]]),
+                ("greedy", _request_state()),
+                ("plain", _request_state()),
+                ("seeded", state),
+            ],
+            [
+                _segment("greedy", 0, [first]),
+                _segment("plain", 2, []),
                 _segment("seeded", 3, [*undrafted[:2], 63]),
             ],
         )
-
-        assert output == [greedy, undrafted]
+        assert output == [[first, second], [plain], undrafted]
         if min_tokens:
-            assert output[1].index(0) == 2
+            assert output[2].index(0) == 2
 
     def test_copies_only_the_window_rows(self) -> None:
         # The same step can carry gigabytes of prefill logits.
@@ -612,13 +566,41 @@ class TestVerifySpecDecode:
 
         assert mx.get_peak_memory() - before < logits.nbytes // 4
 
+    def test_only_committed_tokens_carry_over_to_the_next_window(self) -> None:
+        params = SamplingParams(
+            temperature=0,
+            repetition_penalty=2,
+            frequency_penalty=0.5,
+            presence_penalty=0.25,
+            logprob_token_ids=[0, 1, 2],
+        )
+        params._bad_words_token_ids = [[1, 2, 0]]
+        state = RequestState([0, 1], 1, params, generated_tokens=1)
+        controller = SpeculativeDecodeController(logprobs_mode="processed_logits")
+        assert controller.draft_limit(state, [1], 2) == 2
+        logits = mx.array([[[6.0, 4.0, 5.0]] * 3])
+
+        # The word spans the committed 1 and draft 2. Its mask forces a correction.
+        tokens, scores = controller.verify(
+            logits, [("r", state)], [_segment("r", 0, [2, 1])]
+        )
+        assert tokens == [[2, 2]]
+        assert scores.logprobs[:2, 1:].tolist() == [[3, 1.25, 5], [-mx.inf, 1.25, 1.75]]
+
+        state.token_ids.extend(tokens[0])
+        tokens, scores = controller.verify(
+            logits, [("r", state)], [_segment("r", 0, [0])]
+        )
+        assert tokens == [[0, 0]]
+        assert scores.logprobs[:, 1:].tolist() == [[3, 1.25, 1.25], [2.25, 1.25, 1.25]]
+
     def test_stateless_constraints_apply_to_draft_and_bonus_rows(self) -> None:
         state = _request_state()
         state.sampling_params.allowed_token_ids = [7, 8]
         state.sampling_params.logit_bias = {8: 5.0}
         controller = SpeculativeDecodeController()
         assert controller.draft_limit(state, [1], 3) == 3
-        output = controller.verify(
+        output, _ = controller.verify(
             _logits([7, 9, 9]), [("r0", state)], (_segment("r0", 0, [7, 8]),)
         )
         assert output == [[7, 8, 8]]
@@ -633,7 +615,7 @@ class TestVerifySpecDecode:
         logits = _logits([7, 8, 2])
         logits[0, :, 2] = 20.0
 
-        output = SpeculativeDecodeController().verify(
+        output, _ = SpeculativeDecodeController().verify(
             logits, [("r0", state)], [_segment("r0", 0, drafts)]
         )
         assert output == [expected]
@@ -643,7 +625,7 @@ class TestVerifySpecDecode:
         state.sampling_params.structured_outputs = StructuredOutputsParams(regex="a*")
         logits = mx.array([[[-mx.inf, 1.0, 3.0, 2.0], [-mx.inf, -mx.inf, 2.0, 3.0]]])
 
-        output = SpeculativeDecodeController().verify(
+        output, _ = SpeculativeDecodeController().verify(
             logits, [("r0", state)], (_segment("r0", 0, [1]),)
         )
 
@@ -658,7 +640,7 @@ class TestVerifySpecDecode:
         logits = _logits([7, 9])
         logits[0, :, 5] = 20.0
 
-        output = SpeculativeDecodeController(_engine_key).verify(
+        output, _ = SpeculativeDecodeController(_engine_key).verify(
             logits, [("r0", state)], [_segment("r0", 0, [7])]
         )
         assert output == [[7, 9]]

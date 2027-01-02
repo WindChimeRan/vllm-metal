@@ -113,7 +113,6 @@ from vllm_metal.v1.sampling_batch import (
     mask_token_ids,
     native_sampling_key,
     sample_decode_tokens,
-    sample_from_logits,
     sample_prefill_tokens,
 )
 from vllm_metal.v1.spec_decode import (
@@ -191,6 +190,7 @@ class RequestState:
     # boundary instead of self-tracking it, so a cache hit shared across
     # requests skips re-ingest for the draft's KV too (#482).
     num_computed_tokens: int = 0
+    penalty_history: tuple[int, mx.array] | None = None
 
 
 @dataclass
@@ -408,7 +408,7 @@ class MetalModelRunner:
         self._model_lifecycle = ModelLifecycle(self, self._model_adapter)
         self._lora = MetalLoRARuntime()
         self._spec_decode_controller = SpeculativeDecodeController(
-            self._next_native_sample_key
+            self._next_native_sample_key, self.model_config.logprobs_mode
         )
 
         self.model: Any = None
@@ -1876,52 +1876,9 @@ class MetalModelRunner:
 
         mode = self.model_config.logprobs_mode
         if has_scheduled_drafts:
-            decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
-            decode_logprobs_rows: list[LogprobsLists | None] = [None] * len(decode_reqs)
-            spec_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if segment.draft_token_ids
-            ]
-            spec_token_ids = self._spec_decode_controller.verify(
-                logits,
-                [req for _, req, _ in spec_items],
-                [segment for _, _, segment in spec_items],
+            decode_token_ids, decode_logprobs = self._spec_decode_controller.verify(
+                logits, decode_reqs, decode_segments
             )
-            for (decode_index, _, _), sampled_ids in zip(
-                spec_items,
-                spec_token_ids,
-                strict=True,
-            ):
-                decode_token_ids[decode_index] = sampled_ids
-
-            plain_items = [
-                (i, req, segment)
-                for i, (req, segment) in enumerate(
-                    zip(decode_reqs, decode_segments, strict=True)
-                )
-                if not segment.draft_token_ids
-            ]
-            if plain_items:
-                plain_result = sample_from_logits(
-                    logits[
-                        0, mx.array([seg.start_row for _, _, seg in plain_items]), :
-                    ],
-                    [state for _, (_, state), _ in plain_items],
-                    logprobs_mode=mode,
-                    next_native_rng_key=self._next_native_sample_key,
-                )
-                for plain_index, (decode_index, _, _) in enumerate(plain_items):
-                    decode_token_ids[decode_index] = [
-                        plain_result.token_ids[plain_index]
-                    ]
-                    if plain_result.logprobs is not None:
-                        decode_logprobs_rows[decode_index] = (
-                            plain_result.logprobs.slice_request(plain_index, 1)
-                        )
-            decode_logprobs = SamplingBatch.merge_logprobs_rows(decode_logprobs_rows)
         else:
             decode_result = sample_decode_tokens(
                 logits,
@@ -1998,7 +1955,7 @@ class MetalModelRunner:
 
         for i, (req_id, _) in enumerate(batch.paged_decode_reqs):
             logprobs = (
-                decode_logprobs.slice_request(i, 1)
+                decode_logprobs.slice_request(i, len(decode_token_ids[i]))
                 if decode_logprobs is not None
                 else None
             )

@@ -12,6 +12,7 @@ from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 
 from tests.stub_runner import make_stub_runner
 from vllm_metal.metal import get_ops
+from vllm_metal.v1.model_runner import RequestState
 from vllm_metal.v1.sampling_batch import (
     SamplingBatch,
     native_sampling_key,
@@ -22,13 +23,11 @@ BATCH_SIZE = 4
 
 
 def _draw(logits: mx.array, params: list[SamplingParams], key: mx.array) -> mx.array:
-    tokens, _ = SamplingBatch.sample(
+    return SamplingBatch.from_requests(
         logits,
-        params,
+        [RequestState([], 0, sp) for sp in params],
         next_native_rng_key=lambda: key,
-        output_lengths=[0] * len(params),
-    )
-    return tokens
+    ).tokens
 
 
 def _reference_filtered_logits(
@@ -433,13 +432,7 @@ class TestTopKTopPMaskParity:
             Mock(side_effect=AssertionError("Unexpected vocabulary sort")),
         )
 
-        actual = SamplingBatch.sample(
-            logits,
-            params,
-            next_native_rng_key=lambda: key,
-            output_lengths=[0, 0],
-        )[0]
-
+        actual = _draw(logits, params, key)
         assert actual.tolist() == expected.tolist()
 
 
@@ -633,14 +626,17 @@ class TestSeededNativeSampling:
         engine_seed: int = 0,
     ) -> list[int]:
         key = mx.random.key(engine_seed)
-        tokens = SamplingBatch.sample(
-            logits,
-            params,
-            next_native_rng_key=lambda: key,
-            output_lengths=output_lengths,
-        )[0]
-        mx.eval(tokens)
-        return tokens.tolist()
+        requests = [
+            RequestState([0] * n, 0, sp)
+            for sp, n in zip(params, output_lengths, strict=True)
+        ]
+        return (
+            SamplingBatch.from_requests(
+                logits, requests, next_native_rng_key=lambda: key
+            )
+            .resolve()
+            .token_ids
+        )
 
     @pytest.mark.parametrize(
         ("params", "steps_per_call"),
@@ -657,14 +653,11 @@ class TestSeededNativeSampling:
         logits = mx.random.normal((len(params), VOCAB_SIZE), key=mx.random.key(3))
         runner = make_stub_runner()
         steps = 4
-        for n in range(steps):
-            tokens = SamplingBatch.sample(
-                logits,
-                params,
-                next_native_rng_key=runner._next_native_sample_key,
-                output_lengths=[n] * len(params),
-            )[0]
-            mx.eval(tokens)
+        requests = [RequestState([], 0, sp) for sp in params]
+        for _ in range(steps):
+            SamplingBatch.from_requests(
+                logits, requests, next_native_rng_key=runner._next_native_sample_key
+            ).resolve()
         assert runner._native_sampling_step == steps_per_call * steps
 
     def test_row_key_is_pure_and_position_dependent(self) -> None:

@@ -197,11 +197,10 @@ class TestNgramProposer:
 
         assert proposer.propose(ctx) is None
 
-    @pytest.mark.parametrize("options", [{"logprobs": 0}, {"max_tokens": 1}])
-    def test_skips_ineligible_request(self, options) -> None:
+    def test_skips_request_without_output_budget(self) -> None:
         proposer = _proposer()
         state = _request_state([1, 2, 3, 1, 2, 3, 1, 2])
-        state.sampling_params = SamplingParams(**options)
+        state.sampling_params = SamplingParams(max_tokens=1)
         ctx = _context(decode_reqs=[("r0", state)])
 
         assert proposer.propose(ctx) is None

@@ -42,10 +42,10 @@ See the [Speculators model card](https://huggingface.co/RedHatAI/Qwen3-4B-specul
 for the trained pair and evaluation. Other architectures and checkpoints that
 omit draft embeddings or output weights are not supported.
 
-Requests with penalties, grammar constraints or sample logprobs fall back to
-target-only generation. Asynchronous scheduling, LoRA, TurboQuant and KV
-offloading are not supported with DSpark. Leave draft cache precision unset; the
-target's activation precision must match the draft checkpoint.
+Requests with grammar constraints use target-only generation. DSpark does not
+support asynchronous scheduling, LoRA, TurboQuant or KV offloading. Leave draft
+cache precision unset. The target's activation precision must match the draft
+checkpoint.
 
 ## Tune drafting
 

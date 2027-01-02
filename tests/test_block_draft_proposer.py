@@ -219,8 +219,6 @@ def test_compiled_draft_follows_storage_recreated_by_sleep(proposer):
 @pytest.mark.parametrize(
     "kind",
     [
-        "penalty",
-        "logprobs",
         "grammar",
         "zero_k",
         "context_limit",
@@ -233,9 +231,7 @@ def test_compiled_draft_follows_storage_recreated_by_sleep(proposer):
 def test_non_drafting_rows_still_commit_features(kind, proposer, draft_batches):
     params = SamplingParams(
         temperature=0,
-        presence_penalty=0.5 if kind == "penalty" else 0,
         max_tokens={"output_budget": 1, "last_output": 2}.get(kind, 16),
-        logprobs=1 if kind == "logprobs" else None,
         stop_token_ids=[2] if kind == "stop_token" else None,
         structured_outputs=StructuredOutputsParams(choice=["yes", "no"])
         if kind == "grammar"

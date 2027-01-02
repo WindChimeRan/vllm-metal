@@ -122,7 +122,7 @@ def _serve(pair, caching, path):
 
     def record_verify(logits, requests, segments):
         result = verify(logits, requests, segments)
-        for segment, tokens in zip(segments, result, strict=True):
+        for segment, tokens in zip(segments, result.token_ids, strict=True):
             count = len(segment.draft_token_ids)
             stats["drafted"] += count
             stats["rejected"] += count - len(tokens) + 1

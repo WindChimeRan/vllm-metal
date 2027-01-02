@@ -143,7 +143,7 @@ def _generate_with_acceptance_counting(llm: LLM, prompt: str, max_tokens: int):
         # Each verified row is (accepted drafts) + 1 trailing token (bonus on full
         # accept, else the target's correction), so accepted = len - 1.
         result = original_verify(logits, decode_reqs, decode_segments)
-        for segment, output_ids in zip(decode_segments, result, strict=True):
+        for segment, output_ids in zip(decode_segments, result.token_ids, strict=True):
             counts["drafted"] += len(segment.draft_token_ids)
             counts["accepted"] += len(output_ids) - 1
         return result

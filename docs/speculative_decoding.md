@@ -26,6 +26,10 @@ ones. The target samples every drafted position and keeps the drafts it matches,
 so speculation does not change the output distribution beyond floating-point
 rounding. Higher temperatures accept fewer drafts.
 
+Penalties and bad words see the generated tokens and the earlier drafts in
+the same window. Repetition penalties also cover the prompt. Output scores
+come from the target for each accepted token and the correction or bonus.
+
 Requests can draft before reaching `min_tokens`, even when it equals `max_tokens`.
 The native sampler suppresses stop tokens at each position below the minimum,
 including the bonus token. If a grammar permits only stops, those choices remain
@@ -33,7 +37,6 @@ available. Qwen MTP also masks stop tokens when proposing drafts.
 
 These methods currently have these Metal-specific constraints:
 
-- Requests with penalties, bad words or output logprobs run without speculation.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.
