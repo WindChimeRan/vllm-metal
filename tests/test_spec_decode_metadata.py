@@ -194,26 +194,20 @@ class TestSpecDecodePolicy:
         state = _request_state(generated_tokens=4, max_tokens=max_tokens)
         assert SpeculativeDecodeController().draft_limit(state, [1], 3) == expected
 
-    def test_logits_processor_controls_are_not_drafted(self) -> None:
+    @pytest.mark.parametrize(
+        "options",
+        [{"presence_penalty": 0.3}, {"logprobs": 0}, {"logprob_token_ids": [0, 3]}],
+    )
+    def test_history_and_scores_disable_drafting(self, options) -> None:
         state = SimpleNamespace(
-            sampling_params=SamplingParams(temperature=0.0, logit_bias={1: 5.0}),
-            generated_tokens=1,
+            sampling_params=SamplingParams(**options), generated_tokens=1
         )
-        assert SpeculativeDecodeController().draft_limit(state, [1], 3) == 0
-
-    @pytest.mark.parametrize("native_sampling", [False, True])
-    def test_sampled_requests_are_drafted_with_native_sampling(
-        self, native_sampling: bool
-    ) -> None:
-        controller = SpeculativeDecodeController(
-            _engine_key if native_sampling else None
-        )
-        params = SamplingParams(temperature=0.6, top_k=20, top_p=0.95)
-        state = SimpleNamespace(sampling_params=params, generated_tokens=1)
-        assert controller.draft_limit(state, [1], 3) == (3 if native_sampling else 0)
-
-        params.repetition_penalty = 1.1
+        controller = SpeculativeDecodeController(_engine_key)
         assert controller.draft_limit(state, [1], 3) == 0
+        with pytest.raises(NotImplementedError, match="Speculative verification"):
+            controller.verify(
+                _logits([7, 9]), [("r0", state)], [_segment("r0", 0, [7])]
+            )
 
     @pytest.mark.parametrize("generated", [1, 2])
     def test_min_tokens_never_delays_drafting(self, generated) -> None:
@@ -372,7 +366,7 @@ class TestSpecDecodePolicy:
 
 
 class TestGemma4MTPDraftSeeds:
-    @pytest.mark.parametrize("skip_reason", ["sampled", "output_budget", "stop_token"])
+    @pytest.mark.parametrize("skip_reason", ["output_budget", "stop_token"])
     def test_decode_seeds_use_last_accepted_target_row(self, skip_reason) -> None:
         live = _request_state()
         live.token_ids = [5, 6, 8]
@@ -385,7 +379,6 @@ class TestGemma4MTPDraftSeeds:
                 (
                     "r1",
                     _request_state(
-                        temperature=0.7 if skip_reason == "sampled" else 0.0,
                         max_tokens=2 if skip_reason == "output_budget" else 16,
                         stop_token_ids=[9] if skip_reason == "stop_token" else None,
                     ),
@@ -489,17 +482,6 @@ class TestGemma4MTPDraftSeeds:
 
 
 class TestVerifySpecDecode:
-    def test_specific_token_logprobs_are_not_draft_eligible(self) -> None:
-        state = SimpleNamespace(
-            sampling_params=SamplingParams(
-                temperature=0.0,
-                logprob_token_ids=[0, 3],
-            ),
-            generated_tokens=1,
-        )
-
-        assert SpeculativeDecodeController().draft_limit(state, [1], 3) == 0
-
     def test_accepts_all_drafts_and_emits_bonus_token(self) -> None:
         segment = PagedDecodeSegment(
             req_id="r0",
@@ -589,12 +571,12 @@ class TestVerifySpecDecode:
             pytest.fail("seeded draw consumed an engine key")
 
         undrafted = [
-            SamplingBatch.native_sample_tokens(
+            SamplingBatch.sample(
                 mx.array(logits[0, 3 + i : 4 + i]),
                 [params],
                 next_native_rng_key=unexpected_key,
                 output_lengths=[5 + i],
-            ).item()
+            )[0].item()
             for i in range(3)
         ]
         greedy = mx.argmax(logits[0, greedy_row : greedy_row + 2], axis=-1).tolist()
@@ -630,23 +612,16 @@ class TestVerifySpecDecode:
 
         assert mx.get_peak_memory() - before < logits.nbytes // 4
 
-    def test_rejects_sampling_without_native_sampling(self) -> None:
-        segment = PagedDecodeSegment(
-            req_id="r0",
-            input_token_ids=(6, 7),
-            start_row=0,
-            num_query_tokens=2,
-            draft_token_ids=(7,),
-            cache_start_pos=1,
-            block_ids=((0,),),
+    def test_stateless_constraints_apply_to_draft_and_bonus_rows(self) -> None:
+        state = _request_state()
+        state.sampling_params.allowed_token_ids = [7, 8]
+        state.sampling_params.logit_bias = {8: 5.0}
+        controller = SpeculativeDecodeController()
+        assert controller.draft_limit(state, [1], 3) == 3
+        output = controller.verify(
+            _logits([7, 9, 9]), [("r0", state)], (_segment("r0", 0, [7, 8]),)
         )
-
-        with pytest.raises(NotImplementedError, match="with native sampling"):
-            SpeculativeDecodeController().verify(
-                _logits([7, 9]),
-                [("r0", _request_state(temperature=0.7))],
-                (segment,),
-            )
+        assert output == [[7, 8, 8]]
 
     @pytest.mark.parametrize(
         "drafts,expected",

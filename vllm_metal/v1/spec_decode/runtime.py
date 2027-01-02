@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING, Protocol, cast
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
-from vllm_metal.v1.sampling_batch import NativeSamplingPlan
+from vllm_metal.v1.sampling_batch import (
+    SamplingBatch,
+    needs_history,
+)
 from vllm_metal.v1.spec_decode.mtp.qwen import is_qwen_mtp
 
 if TYPE_CHECKING:
@@ -22,10 +25,8 @@ if TYPE_CHECKING:
 
 
 _UNSUPPORTED_SAMPLING = (
-    "Speculative decode verification on Metal supports greedy "
-    "requests and, with native sampling, temperature, top-k, "
-    "top-p and min-p. It does not support penalties, token "
-    "constraints, sample logprobs, or logit_bias."
+    "Speculative verification on Metal does not support penalties, bad words "
+    "or sample logprobs."
 )
 
 
@@ -77,6 +78,12 @@ class SpeculativeDecodeController:
         self, next_native_rng_key: Callable[[], mx.array] | None = None
     ) -> None:
         self._next_native_rng_key = next_native_rng_key
+
+    @staticmethod
+    def _can_verify(params: SamplingParams) -> bool:
+        # History would need to include each draft prefix, and scores would
+        # need to follow the accepted tokens through the output processor.
+        return not needs_history(params) and params.num_logprobs is None
 
     @staticmethod
     def active_spec_decode_tokens(
@@ -164,10 +171,7 @@ class SpeculativeDecodeController:
                     f"token accounting for {req_id!r}: expected "
                     f"{expected_num_scheduled}, got {actual_num_scheduled}"
                 )
-            if not NativeSamplingPlan.supports(
-                request_by_id[req_id].sampling_params,
-                allow_random=self._next_native_rng_key is not None,
-            ):
+            if not self._can_verify(request_by_id[req_id].sampling_params):
                 raise NotImplementedError(_UNSUPPORTED_SAMPLING)
 
     def build_decode_segments(
@@ -216,19 +220,16 @@ class SpeculativeDecodeController:
         if not decode_segments:
             return []
 
-        for (req_id, _), segment in zip(decode_reqs, decode_segments, strict=True):
+        params = []
+        for (req_id, state), segment in zip(decode_reqs, decode_segments, strict=True):
             if req_id != segment.req_id:
                 raise ValueError(
                     "Speculative decode verification received mismatched request "
                     f"metadata: {req_id!r} != {segment.req_id!r}"
                 )
-
-        plan = NativeSamplingPlan.select(
-            [state.sampling_params for _, state in decode_reqs],
-            self._next_native_rng_key,
-        )
-        if plan is None:
-            raise NotImplementedError(_UNSUPPORTED_SAMPLING)
+            if not self._can_verify(state.sampling_params):
+                raise NotImplementedError(_UNSUPPORTED_SAMPLING)
+            params.append(state.sampling_params)
 
         # Undrafted requests can leave gaps between verification windows.
         first = decode_segments[0].start_row
@@ -246,8 +247,10 @@ class SpeculativeDecodeController:
             end += segment.num_query_tokens
         else:
             packed = logits[0, first:end]
-        target_tokens = plan.sample(
+        target_tokens, _ = SamplingBatch.sample(
             packed,
+            params,
+            next_native_rng_key=self._next_native_rng_key,
             output_lengths=[state.generated_tokens for _, state in decode_reqs],
             row_counts=widths,
         )
@@ -288,9 +291,7 @@ class SpeculativeDecodeController:
             or not params.stop_token_ids_set.isdisjoint(sampled_ids)
         ):
             return 0
-        if not NativeSamplingPlan.supports(
-            params, allow_random=self._next_native_rng_key is not None
-        ):
+        if not self._can_verify(params):
             return 0
         return limit
 

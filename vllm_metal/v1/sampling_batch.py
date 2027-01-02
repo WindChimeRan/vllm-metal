@@ -7,34 +7,20 @@ import hashlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
 import numpy as np
-import torch
 from vllm.sampling_params import SamplingParams
-from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplerOutput
+from vllm.v1.outputs import LogprobsLists
 
 from vllm_metal.metal import get_ops
-from vllm_metal.tensor_bridge import mlx_to_torch
-from vllm_metal.v1.logits_processors import (
-    BatchMinPLogitsProcessor,
-    BatchUpdate,
-    LogitsProcessor,
-    LogitsProcessors,
-)
-from vllm_metal.v1.sampling import Sampler, SamplingMetadata
-from vllm_metal.v1.sampling.builtin_logits_processors import (
-    LogitBiasLogitsProcessor,
-    MinTokensLogitsProcessor,
-)
-from vllm_metal.v1.sampling.torch_utils import make_tensor_with_pad
+from vllm_metal.v1.logprobs import token_scores
 
 if TYPE_CHECKING:
     from vllm_metal.v1.model_runner import RequestState
 
 GREEDY_TEMPERATURE_EPS = 1e-5
-_EMPTY_LOGITSPROCS = LogitsProcessors()
 
 
 @dataclass(frozen=True)
@@ -85,54 +71,189 @@ def min_tokens_mask(
     return _stop_mask(tuple(spans)) if spans else None
 
 
-@dataclass(frozen=True, slots=True)
-class NativeSamplingPlan:
-    """One routing decision for a sub-batch, before submitting any GPU work."""
+def _uses_penalties(sp: SamplingParams) -> bool:
+    return (
+        sp.repetition_penalty != 1
+        or sp.frequency_penalty != 0
+        or sp.presence_penalty != 0
+    )
 
-    params: Sequence[SamplingParams]
-    next_native_rng_key: Callable[[], mx.array] | None
-    has_min_tokens: bool
 
-    @staticmethod
-    def supports(sp: SamplingParams, *, allow_random: bool) -> bool:
-        return (
-            (sp.temperature < GREEDY_TEMPERATURE_EPS or allow_random)
-            and sp.frequency_penalty == 0.0
-            and sp.presence_penalty == 0.0
-            and sp.repetition_penalty == 1.0
-            and sp.num_logprobs is None
-            and not sp.allowed_token_ids
-            and not sp.bad_words_token_ids
-            and not sp.logit_bias
+def needs_history(sp: SamplingParams) -> bool:
+    return _uses_penalties(sp) or bool(sp.bad_words_token_ids)
+
+
+def _apply_token_controls(
+    logits: mx.array,
+    params: Sequence[SamplingParams],
+    requests: Sequence[RequestState] | None,
+) -> mx.array:
+    allowed_rows: list[int] = []
+    allowed_ids: list[int] = []
+    blocked_rows: list[int] = []
+    blocked_ids: list[int] = []
+    bias_rows: list[int] = []
+    bias_ids: list[int] = []
+    biases: list[float] = []
+    for row, sp in enumerate(params):
+        if sp.allowed_token_ids:
+            allowed_rows.extend([row] * len(sp.allowed_token_ids))
+            allowed_ids.extend(sp.allowed_token_ids)
+        if sp.bad_words_token_ids:
+            assert requests is not None
+            req = requests[row]
+            generated = len(req.token_ids) - req.prompt_len
+            for word in sp.bad_words_token_ids:
+                n = len(word) - 1
+                if not n or (n <= generated and req.token_ids[-n:] == word[:-1]):
+                    blocked_rows.append(row)
+                    blocked_ids.append(word[-1])
+        if sp.logit_bias:
+            bias_rows.extend([row] * len(sp.logit_bias))
+            bias_ids.extend(sp.logit_bias)
+            biases.extend(sp.logit_bias.values())
+    if allowed_ids or blocked_ids:
+        blocked = mx.broadcast_to(
+            mx.array([bool(sp.allowed_token_ids) for sp in params])[:, None],
+            logits.shape,
         )
+        if allowed_ids:
+            blocked[mx.array(allowed_rows), mx.array(allowed_ids)] = False
+        if blocked_ids:
+            blocked[mx.array(blocked_rows), mx.array(blocked_ids)] = True
+        logits = mx.where(blocked, -mx.inf, logits)
+    if biases:
+        logits = (
+            logits.astype(mx.float32)
+            .at[mx.array(bias_rows), mx.array(bias_ids)]
+            .add(mx.array(biases, dtype=mx.float32))
+        )
+    return logits
+
+
+def _apply_penalties(logits: mx.array, requests: Sequence[RequestState]) -> mx.array:
+    logits = logits.astype(mx.float32)
+    params = [req.sampling_params for req in requests]
+    vocab = logits.shape[1]
+
+    def counts(histories: list[list[int]]) -> mx.array:
+        width = max(map(len, histories))
+        values = mx.zeros((len(histories), vocab + 1), dtype=mx.int32)
+        if width:
+            ids = mx.array([ids + [vocab] * (width - len(ids)) for ids in histories])
+            ids = mx.where((ids >= 0) & (ids < vocab), ids, vocab)
+            values = values.at[mx.arange(len(histories))[:, None], ids].add(1)
+        return values[:, :vocab]
+
+    output = counts([req.token_ids[req.prompt_len :] for req in requests])
+    seen = output > 0
+    if any(sp.repetition_penalty != 1 for sp in params):
+        prompt = counts([req.token_ids[: req.prompt_len] for req in requests])
+        rep = mx.array([sp.repetition_penalty for sp in params], dtype=mx.float32)[
+            :, None
+        ]
+        scale = mx.where(seen | (prompt > 0), rep, 1)
+        logits = mx.where(logits > 0, logits / scale, logits * scale)
+    frequency = mx.array([sp.frequency_penalty for sp in params], dtype=mx.float32)[
+        :, None
+    ]
+    presence = mx.array([sp.presence_penalty for sp in params], dtype=mx.float32)[
+        :, None
+    ]
+    return logits - frequency * output - presence * seen
+
+
+@dataclass(frozen=True)
+class SamplingBatch:
+    """A lazy token draw and the optional scores that travel with it."""
+
+    tokens: mx.array
+    scores: tuple[mx.array, mx.array, mx.array] | None = None
 
     @classmethod
-    def select(
+    def from_requests(
         cls,
-        params: Sequence[SamplingParams],
-        next_native_rng_key: Callable[[], mx.array] | None,
-    ) -> NativeSamplingPlan | None:
-        """Return None when the whole sub-batch needs the reference sampler."""
-        if not params:
-            return None
-        greedy = True
-        has_min_tokens = False
-        for sp in params:
-            if not cls.supports(sp, allow_random=next_native_rng_key is not None):
-                return None
-            greedy &= sp.temperature < GREEDY_TEMPERATURE_EPS
-            has_min_tokens |= sp.min_tokens > 0
-        return cls(params, None if greedy else next_native_rng_key, has_min_tokens)
+        logits_2d: mx.array,
+        requests: Sequence[RequestState],
+        *,
+        next_native_rng_key: Callable[[], mx.array] | None = None,
+        logprobs_mode: str = "raw_logprobs",
+    ) -> SamplingBatch:
+        params = [req.sampling_params for req in requests]
+        score = any(sp.num_logprobs is not None for sp in params)
+        raw = score and logprobs_mode in ("raw_logprobs", "raw_logits")
+        # Preemption can reset generated_tokens while retaining the output history.
+        tokens, processed = cls.sample(
+            logits_2d,
+            params,
+            output_lengths=[len(req.token_ids) - req.prompt_len for req in requests],
+            next_native_rng_key=next_native_rng_key,
+            requests=requests,
+            preserve_raw=raw,
+        )
+        if not score:
+            return cls(tokens)
 
+        k = max(
+            (
+                logits_2d.shape[1] if sp.logprobs == -1 else sp.logprobs
+                for sp in params
+                if sp.logprobs is not None and not sp.logprob_token_ids
+            ),
+            default=0,
+        )
+        scores = token_scores(
+            logits_2d if raw else processed,
+            tokens,
+            k,
+            logprobs_mode,
+            [sp.logprob_token_ids for sp in params],
+        )
+        return cls(tokens, scores)
+
+    def resolve(self) -> _SamplingResult:
+        if self.scores is None:
+            return _SamplingResult(self.tokens.tolist())
+        ids, values, ranks = self.scores
+        mx.eval(self.tokens, ids, values, ranks)
+        return _SamplingResult(
+            self.tokens.tolist(),
+            LogprobsLists(np.array(ids), np.array(values), np.array(ranks)),
+        )
+
+    @staticmethod
+    def merge_logprobs_rows(
+        rows: Sequence[LogprobsLists | None],
+    ) -> LogprobsLists | None:
+        """Merge per-request sample logprobs from sampling calls."""
+        width = max(
+            (row.logprobs.shape[1] for row in rows if row is not None), default=0
+        )
+        if not width:
+            return None
+        ids = np.zeros((len(rows), width), dtype=np.int32)
+        scores = np.full(ids.shape, -np.inf, dtype=np.float32)
+        ranks = np.zeros(len(rows), dtype=np.int32)
+        for i, row in enumerate(rows):
+            if row is not None:
+                n = row.logprobs.shape[1]
+                ids[i, :n] = row.logprob_token_ids[0]
+                scores[i, :n] = row.logprobs[0]
+                ranks[i] = row.sampled_token_ranks[0]
+        return LogprobsLists(ids, scores, ranks)
+
+    @staticmethod
     def sample(
-        self,
         logits: mx.array,
+        params: Sequence[SamplingParams],
         *,
         output_lengths: Sequence[int],
+        next_native_rng_key: Callable[[], mx.array] | None,
         row_counts: Sequence[int] | None = None,
-    ) -> mx.array:
-        """Sample each window from its output length. Read raw scores before in-place masking."""
-        params = self.params
+        requests: Sequence[RequestState] | None = None,
+        preserve_raw: bool = False,
+    ) -> tuple[mx.array, mx.array]:
+        """Draw tokens and expose the distribution used for processed scores."""
         if len(output_lengths) != len(params):
             raise ValueError("expected one output length per request")
         if row_counts is not None and (
@@ -142,13 +263,29 @@ class NativeSamplingPlan:
         num_rows = len(params) if row_counts is None else sum(row_counts)
         if logits.ndim != 2 or logits.shape[0] != num_rows:
             raise ValueError("sampling windows must cover the packed logits")
-        if self.has_min_tokens:
+
+        rows = params
+        if row_counts is not None:
+            rows = [
+                sp
+                for sp, width in zip(params, row_counts, strict=True)
+                for _ in range(width)
+            ]
+        if any(
+            sp.logit_bias or sp.allowed_token_ids or sp.bad_words_token_ids
+            for sp in params
+        ):
+            logits = _apply_token_controls(logits, rows, requests)
+        if any(sp.min_tokens for sp in params):
             mask = min_tokens_mask(zip(params, output_lengths, strict=True), row_counts)
             if mask is not None:
-                logits = mask(logits)
-        if self.next_native_rng_key is None:
-            return mx.argmax(logits, axis=-1)
-
+                # The stop kernel aliases its input. Keep raw scores readable.
+                logits = mask(logits + 0 if preserve_raw else logits)
+        if any(_uses_penalties(sp) for sp in params):
+            assert requests is not None
+            logits = _apply_penalties(logits, requests)
+        if all(sp.temperature < GREEDY_TEMPERATURE_EPS for sp in params):
+            return mx.argmax(logits, axis=-1), logits
         row_keys = None
         if any(sp.seed is not None for sp in params):
             row_keys = [
@@ -164,141 +301,12 @@ class NativeSamplingPlan:
             sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
             for sp in params
         )
-        if row_counts is not None:
-            params = [
-                sp
-                for sp, width in zip(params, row_counts, strict=True)
-                for _ in range(width)
-            ]
-        return SamplingBatch._native_random_tokens(
-            logits,
-            params,
-            self.next_native_rng_key() if needs_engine_key else None,
-            row_keys=row_keys,
-        )
-
-
-class SamplingBatch:
-    """Per-step state for the CPU sampler."""
-
-    # MPS exponential_ can return zeros and corrupt the Gumbel draw (#622).
-    SAMPLER_DEVICE: ClassVar[torch.device] = torch.device("cpu")
-
-    def __init__(
-        self,
-        sampling_params_list: Sequence[SamplingParams],
-        prompt_token_id_lists: Sequence[list[int]],
-        output_token_id_lists: Sequence[list[int]],
-        *,
-        vocab_size: int,
-        generators: dict[int, torch.Generator] | None = None,
-    ) -> None:
-        batch_size = len(sampling_params_list)
-        if len(prompt_token_id_lists) != batch_size:
-            raise ValueError(
-                "Expected prompt token ids for each request in the batch "
-                f"(len(prompt_token_id_lists)={len(prompt_token_id_lists)} "
-                f"!= batch_size={batch_size})."
-            )
-        if len(output_token_id_lists) != batch_size:
-            raise ValueError(
-                "Expected output token ids for each request in the batch "
-                f"(len(output_token_id_lists)={len(output_token_id_lists)} "
-                f"!= batch_size={batch_size})."
-            )
-
-        self.sampling_params_list = list(sampling_params_list)
-        self.prompt_token_id_lists = list(prompt_token_id_lists)
-        self.output_token_id_lists = list(output_token_id_lists)
-        self.vocab_size = vocab_size
-        self.generators = {} if generators is None else generators
-        self._specific_ids, self._topk_requests = self._split_logprob_requests()
-        self.all_greedy = all(
-            sampling_params.temperature < GREEDY_TEMPERATURE_EPS
-            for sampling_params in self.sampling_params_list
-        )
-        self.all_random = not self.all_greedy and all(
-            sampling_params.temperature >= GREEDY_TEMPERATURE_EPS
-            for sampling_params in self.sampling_params_list
-        )
-        self.no_top_p = all(
-            sampling_params.top_p == 1.0
-            for sampling_params in self.sampling_params_list
-        )
-        self.no_top_k = all(
-            sampling_params.top_k <= 0 for sampling_params in self.sampling_params_list
-        )
-        self.no_penalties = all(
-            sampling_params.frequency_penalty == 0.0
-            and sampling_params.presence_penalty == 0.0
-            and sampling_params.repetition_penalty == 1.0
-            for sampling_params in self.sampling_params_list
-        )
-
-    @staticmethod
-    def merge_logprobs_rows(
-        rows: Sequence[LogprobsLists | None],
-    ) -> LogprobsLists | None:
-        """Merge per-request sample logprobs from sampling calls."""
-        present_rows = [row for row in rows if row is not None]
-        if not present_rows:
-            return None
-
-        max_width = max(row.logprob_token_ids.shape[1] for row in present_rows)
-        token_rows: list[np.ndarray] = []
-        logprob_rows: list[np.ndarray] = []
-        rank_rows: list[np.ndarray] = []
-
-        for row in rows:
-            if row is None:
-                token_rows.append(np.zeros((1, max_width), dtype=np.int32))
-                logprob_rows.append(
-                    np.full((1, max_width), float("-inf"), dtype=np.float32)
-                )
-                rank_rows.append(np.zeros((1,), dtype=np.int32))
-                continue
-
-            token_ids = row.logprob_token_ids
-            logprobs = row.logprobs
-            if token_ids.shape[1] < max_width:
-                pad_width = max_width - token_ids.shape[1]
-                token_ids = np.pad(
-                    token_ids,
-                    ((0, 0), (0, pad_width)),
-                    mode="constant",
-                    constant_values=0,
-                )
-                logprobs = np.pad(
-                    logprobs,
-                    ((0, 0), (0, pad_width)),
-                    mode="constant",
-                    constant_values=float("-inf"),
-                )
-
-            token_rows.append(token_ids.astype(np.int32, copy=False))
-            logprob_rows.append(logprobs.astype(np.float32, copy=False))
-            rank_rows.append(row.sampled_token_ranks.astype(np.int32, copy=False))
-
-        return LogprobsLists(
-            logprob_token_ids=np.concatenate(token_rows, axis=0),
-            logprobs=np.concatenate(logprob_rows, axis=0),
-            sampled_token_ranks=np.concatenate(rank_rows, axis=0),
-            cu_num_generated_tokens=None,
-        )
-
-    @staticmethod
-    def native_sample_tokens(
-        logits_2d: mx.array,
-        sampling_params_list: Sequence[SamplingParams],
-        *,
-        next_native_rng_key: Callable[[], mx.array] | None,
-        output_lengths: Sequence[int],
-    ) -> mx.array:
-        """Consume native-eligible sampling rows and return lazy token IDs."""
-        plan = NativeSamplingPlan.select(sampling_params_list, next_native_rng_key)
-        if plan is None:
-            raise RuntimeError("Expected a native sampling batch — gate desync.")
-        return plan.sample(logits_2d, output_lengths=output_lengths)
+        key = None
+        if needs_engine_key:
+            if next_native_rng_key is None:
+                raise ValueError("Unseeded random sampling requires an engine key")
+            key = next_native_rng_key()
+        return SamplingBatch._random_draw(logits, rows, key, row_keys=row_keys)
 
     @staticmethod
     def _apply_min_p_mask(
@@ -332,14 +340,14 @@ class SamplingBatch:
         )
 
     @classmethod
-    def _native_random_tokens(
+    def _random_draw(
         cls,
         logits_2d: mx.array,
         sampling_params_list: Sequence[SamplingParams],
         key: mx.array | None,
         *,
         row_keys: Sequence[mx.array | None] | None = None,
-    ) -> mx.array:
+    ) -> tuple[mx.array, mx.array]:
         """Seeded rows use their own key. Other random rows share the batch key."""
         vocab_size = logits_2d.shape[1]
         temperatures: list[float] = []
@@ -383,257 +391,21 @@ class SamplingBatch:
             temperatures = [1.0 if t != 0 else 0.0 for t in temperatures]
         else:
             values = logits_2d.astype(mx.float32)
-        return get_ops().gumbel_sample(
+        tokens = get_ops().gumbel_sample(
             values,
             seeds,
             positions,
             mx.array(temperatures, dtype=mx.float32),
         )
 
-    def _make_temperature(self) -> torch.Tensor | None:
-        if self.all_greedy:
-            return None
-
-        return torch.tensor(
-            [
-                sampling_params.temperature
-                for sampling_params in self.sampling_params_list
-            ],
-            dtype=torch.float32,
-            device=self.SAMPLER_DEVICE,
-        )
-
-    def _make_top_p(self) -> torch.Tensor | None:
-        if self.no_top_p:
-            return None
-
-        return torch.tensor(
-            [sampling_params.top_p for sampling_params in self.sampling_params_list],
-            dtype=torch.float32,
-            device=self.SAMPLER_DEVICE,
-        )
-
-    def _make_top_k(self) -> torch.Tensor | None:
-        if self.no_top_k:
-            return None
-
-        # Torch gathers at vocab_size - top_k, so zero would be out of bounds (#646).
-        return torch.tensor(
-            [
-                sampling_params.top_k
-                if 0 < sampling_params.top_k < self.vocab_size
-                else self.vocab_size
-                for sampling_params in self.sampling_params_list
-            ],
-            dtype=torch.int32,
-            device=self.SAMPLER_DEVICE,
-        )
-
-    def _make_prompt_token_ids(self) -> torch.Tensor | None:
-        if self.no_penalties:
-            return None
-
-        return make_tensor_with_pad(
-            self.prompt_token_id_lists,
-            pad=self.vocab_size,
-            device=self.SAMPLER_DEVICE,
-            dtype=torch.int64,
-            pin_memory=False,
-        )
-
-    def _make_penalty_tensors(
-        self,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        if self.no_penalties:
-            empty = torch.empty(0, dtype=torch.float32, device=self.SAMPLER_DEVICE)
-            return empty, empty, empty
-
-        frequency_penalties = torch.tensor(
-            [
-                sampling_params.frequency_penalty
-                for sampling_params in self.sampling_params_list
-            ],
-            dtype=torch.float32,
-            device=self.SAMPLER_DEVICE,
-        )
-        presence_penalties = torch.tensor(
-            [
-                sampling_params.presence_penalty
-                for sampling_params in self.sampling_params_list
-            ],
-            dtype=torch.float32,
-            device=self.SAMPLER_DEVICE,
-        )
-        repetition_penalties = torch.tensor(
-            [
-                sampling_params.repetition_penalty
-                for sampling_params in self.sampling_params_list
-            ],
-            dtype=torch.float32,
-            device=self.SAMPLER_DEVICE,
-        )
-        return frequency_penalties, presence_penalties, repetition_penalties
-
-    def _make_allowed_token_ids_mask(self) -> torch.Tensor | None:
-        if not any(sp.allowed_token_ids for sp in self.sampling_params_list):
-            return None
-        mask = torch.zeros(
-            len(self.sampling_params_list),
-            self.vocab_size,
-            dtype=torch.bool,
-            device=self.SAMPLER_DEVICE,
-        )
-        for i, sp in enumerate(self.sampling_params_list):
-            if sp.allowed_token_ids:
-                mask[i] = True
-                mask[i, sp.allowed_token_ids] = False
-        return mask
-
-    def _make_bad_words_token_ids(self) -> dict[int, list[list[int]]]:
-        return {
-            i: ids
-            for i, sp in enumerate(self.sampling_params_list)
-            if (ids := sp.bad_words_token_ids)
-        }
-
-    def _split_logprob_requests(
-        self,
-    ) -> tuple[dict[int, list[int]], list[tuple[int, int]]]:
-        """Specific IDs take precedence over top-k on the same request."""
-        token_ids_by_row: dict[int, list[int]] = {}
-        topk_requests = []
-        for i, params in enumerate(self.sampling_params_list):
-            if params.logprob_token_ids:
-                token_ids_by_row[i] = params.logprob_token_ids
-            elif (k := params.logprobs) is not None:
-                topk_requests.append((i, self.vocab_size if k == -1 else k))
-        return token_ids_by_row, topk_requests
-
-    @property
-    def mixes_topk_and_specific_logprobs(self) -> bool:
-        return bool(self._specific_ids) and any(k > 0 for _, k in self._topk_requests)
-
-    def _make_logprob_args(self) -> tuple[int | None, dict[int, list[int]] | None]:
-        # The Torch sampler applies specific IDs batch-wide. Mixed requests
-        # need full scores so each row can gather its own choices.
-        if self.mixes_topk_and_specific_logprobs:
-            return -1, None
-        if not self._specific_ids:
-            return max((k for _, k in self._topk_requests), default=None), None
-        return None, self._specific_ids | {i: [] for i, _ in self._topk_requests}
-
-    def gather_mixed_logprobs(
-        self,
-        sampler: Sampler,
-        output: SamplerOutput,
-    ) -> LogprobsTensors:
-        if output.logprobs_tensors is None:
-            raise RuntimeError(
-                "Sampler returned no logprobs for a mixed logprobs batch."
-            )
-        logprobs = output.logprobs_tensors.logprobs
-        sampled = output.sampled_token_ids[:, 0]
-        max_topk = max(k for _, k in self._topk_requests)
-        topk_token_ids = torch.topk(logprobs, max_topk, dim=-1).indices
-        token_ids_by_row: dict[int, list[int] | torch.Tensor] = dict(self._specific_ids)
-        for i, num_logprobs in self._topk_requests:
-            token_ids_by_row[i] = topk_token_ids[i, :num_logprobs]
-        tensors = sampler.gather_specific_token_logprobs(
-            logprobs, token_ids_by_row, sampled.long()
-        )
-        if tensors is None:
-            raise RuntimeError(
-                "Sampler gathered no logprobs for a mixed logprobs batch."
-            )
-        return tensors
-
-    def _make_logitsprocs(self) -> LogitsProcessors:
-        processors: list[LogitsProcessor] = []
-        min_p_vals = [sp.min_p for sp in self.sampling_params_list]
-        if any(min_p > 0.0 for min_p in min_p_vals):
-            processors.append(
-                BatchMinPLogitsProcessor(
-                    torch.tensor(
-                        min_p_vals,
-                        dtype=torch.float32,
-                        device=self.SAMPLER_DEVICE,
-                    )
-                )
-            )
-        builtin_processor_classes = []
-        if any(sp.logit_bias for sp in self.sampling_params_list):
-            builtin_processor_classes.append(LogitBiasLogitsProcessor)
-        if any(
-            len(tokens) < sp.min_tokens
-            for sp, tokens in zip(
-                self.sampling_params_list, self.output_token_id_lists, strict=True
-            )
+        if (
+            not needs_filter
+            and not needs_min_p
+            and any(sp.num_logprobs is not None for sp in sampling_params_list)
         ):
-            builtin_processor_classes.append(MinTokensLogitsProcessor)
-        if builtin_processor_classes:
-            # The vendored processors expect updates to a persistent batch.
-            batch_update = BatchUpdate(
-                batch_size=len(self.sampling_params_list),
-                removed=(),
-                added=list(
-                    zip(
-                        range(len(self.sampling_params_list)),
-                        self.sampling_params_list,
-                        self.prompt_token_id_lists,
-                        self.output_token_id_lists,
-                        strict=True,
-                    )
-                ),
-                moved=(),
-            )
-            for processor_cls in builtin_processor_classes:
-                processor = processor_cls(None, self.SAMPLER_DEVICE, False)
-                processor.update_state(batch_update)
-                processors.append(processor)
-        if not processors:
-            return _EMPTY_LOGITSPROCS
-        return LogitsProcessors(processors)
-
-    def make_sampling_metadata(self) -> SamplingMetadata:
-        """Create vLLM ``SamplingMetadata`` for this batch."""
-        (
-            frequency_penalties,
-            presence_penalties,
-            repetition_penalties,
-        ) = self._make_penalty_tensors()
-        max_num_logprobs, logprob_token_ids = self._make_logprob_args()
-
-        return SamplingMetadata(
-            temperature=self._make_temperature(),
-            all_greedy=self.all_greedy,
-            all_random=self.all_random,
-            top_p=self._make_top_p(),
-            top_k=self._make_top_k(),
-            generators=self.generators,
-            max_num_logprobs=max_num_logprobs,
-            prompt_token_ids=self._make_prompt_token_ids(),
-            output_token_ids=self.output_token_id_lists,
-            frequency_penalties=frequency_penalties,
-            presence_penalties=presence_penalties,
-            repetition_penalties=repetition_penalties,
-            no_penalties=self.no_penalties,
-            allowed_token_ids_mask=self._make_allowed_token_ids_mask(),
-            bad_words_token_ids=self._make_bad_words_token_ids(),
-            logitsprocs=self._make_logitsprocs(),
-            logprob_token_ids=logprob_token_ids,
-        )
-
-
-def create_request_generator(
-    sampling_params: SamplingParams,
-) -> torch.Generator | None:
-    if sampling_params.seed is None:
-        return None
-    if sampling_params.temperature < GREEDY_TEMPERATURE_EPS:
-        return None
-    generator = torch.Generator(device=SamplingBatch.SAMPLER_DEVICE)
-    generator.manual_seed(sampling_params.seed)
-    return generator
+            scales = mx.array([t or 1.0 for t in temperatures], dtype=mx.float32)
+            values = values / scales[:, None]
+        return tokens, values
 
 
 def native_sampling_key(
@@ -650,68 +422,23 @@ def native_sampling_key(
 def sample_from_logits(
     logits_2d: mx.array,
     requests: Sequence[RequestState],
-    sampler: Sampler,
     *,
-    vocab_size: int,
     next_native_rng_key: Callable[[], mx.array] | None = None,
+    logprobs_mode: str = "raw_logprobs",
 ) -> _SamplingResult:
-    """Consume one row per request. Only Torch needs split token histories."""
-    params = [req.sampling_params for req in requests]
-    # Only a seeded generator can be replaced by a position-derived MLX key.
-    if next_native_rng_key is not None and any(
-        req.generator is not None and req.sampling_params.seed is None
-        for req in requests
-    ):
-        next_native_rng_key = None
-    plan = NativeSamplingPlan.select(params, next_native_rng_key)
-    # Preemption can reset generated_tokens while retaining the output history.
-    if plan is not None:
-        tokens = plan.sample(
-            logits_2d,
-            output_lengths=[len(req.token_ids) - req.prompt_len for req in requests],
-        )
-        mx.eval(tokens)
-        return _SamplingResult(tokens.tolist())
-
-    batch = SamplingBatch(
-        params,
-        [req.token_ids[: req.prompt_len] for req in requests],
-        [req.token_ids[req.prompt_len :] for req in requests],
-        vocab_size=vocab_size,
-        generators={
-            i: req.generator
-            for i, req in enumerate(requests)
-            if req.generator is not None
-        },
-    )
-    return sample_with_torch(logits_2d, batch, sampler)
-
-
-def sample_with_torch(
-    logits_2d: mx.array, batch: SamplingBatch, sampler: Sampler
-) -> _SamplingResult:
-    """Bridge to vLLM's CPU sampler, including raw or processed logprobs."""
-    mx.eval(logits_2d)
-    logits_torch = mlx_to_torch(
-        logits_2d.astype(mx.float32), device=SamplingBatch.SAMPLER_DEVICE
-    )
-    metadata = batch.make_sampling_metadata()
-    output = sampler.forward(logits_torch, metadata)
-    logprobs_tensors = (
-        batch.gather_mixed_logprobs(sampler, output)
-        if batch.mixes_topk_and_specific_logprobs
-        else output.logprobs_tensors
-    )
-    logprobs = logprobs_tensors.tolists() if logprobs_tensors is not None else None
-    return _SamplingResult(output.sampled_token_ids[:, 0].tolist(), logprobs)
+    return SamplingBatch.from_requests(
+        logits_2d,
+        requests,
+        next_native_rng_key=next_native_rng_key,
+        logprobs_mode=logprobs_mode,
+    ).resolve()
 
 
 def sample_decode_tokens(
     logits: mx.array,
     decode_reqs: list[tuple[str, RequestState]],
-    sampler: Sampler,
     *,
-    vocab_size: int,
+    logprobs_mode: str = "raw_logprobs",
     next_native_rng_key: Callable[[], mx.array] | None = None,
 ) -> _SamplingResult:
     """Sample the one-row decode prefix of a packed step without drafts."""
@@ -721,8 +448,7 @@ def sample_decode_tokens(
     return sample_from_logits(
         logits[0, : len(decode_reqs), :],
         [state for _, state in decode_reqs],
-        sampler,
-        vocab_size=vocab_size,
+        logprobs_mode=logprobs_mode,
         next_native_rng_key=next_native_rng_key,
     )
 
@@ -732,9 +458,8 @@ def sample_prefill_tokens(
     prefill_states: Sequence[RequestState | None],
     cu_seqlens: list[int],
     num_decode: int,
-    sampler: Sampler,
     *,
-    vocab_size: int,
+    logprobs_mode: str = "raw_logprobs",
     next_native_rng_key: Callable[[], mx.array] | None = None,
 ) -> _SamplingResult:
     """Sample completed prefills, leaving intermediate chunks (None) untouched."""
@@ -753,8 +478,7 @@ def sample_prefill_tokens(
     result = sample_from_logits(
         last_logits,
         final_reqs,
-        sampler,
-        vocab_size=vocab_size,
+        logprobs_mode=logprobs_mode,
         next_native_rng_key=next_native_rng_key,
     )
     if len(final_reqs) == len(prefill_states):

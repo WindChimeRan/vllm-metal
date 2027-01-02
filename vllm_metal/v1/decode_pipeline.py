@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput
 
     from vllm_metal.v1.model_runner import RequestState, _ExecutionBatch
+    from vllm_metal.v1.sampling_batch import SamplingBatch
     from vllm_metal.v1.spec_decode import PagedDecodeSegment
 
 logger = init_logger(__name__)
@@ -67,7 +68,6 @@ class SchedulerStepShape:
     has_encoder_inputs: bool
     has_spec_tokens: bool
     has_structured_output: bool
-    native_sampling: bool
     # A returning request can lack a pending row even when its KV is cached.
     decode_req_ids: tuple[str, ...]
 
@@ -80,7 +80,6 @@ class SchedulerStepShape:
             (self.has_encoder_inputs, "encoder inputs scheduled"),
             (self.has_spec_tokens, "speculative decode"),
             (self.has_structured_output, "structured output"),
-            (not self.native_sampling, "non-native sampling"),
         )
         for blocked, reason in blockers:
             if blocked:
@@ -111,7 +110,7 @@ class PendingBackfillEntry:
 class PendingSampleStep:
     """One submitted-but-unresolved decode step."""
 
-    tokens: mx.array
+    sample: SamplingBatch
     entries: tuple[PendingBackfillEntry, ...]
     batch: _ExecutionBatch
     scheduler_output: SchedulerOutput
@@ -188,7 +187,9 @@ class DecodePipeline:
         if not decision.eligible:
             self.barrier()
 
-    def submit(self, step: PendingSampleStep) -> MetalAsyncModelRunnerOutput:
+    def submit(
+        self, build_step: Callable[[], PendingSampleStep]
+    ) -> MetalAsyncModelRunnerOutput:
         """Register a deferred step and return its async output wrapper."""
         if not self._step_eligible:
             raise RuntimeError(
@@ -196,19 +197,18 @@ class DecodePipeline:
                 "the runner must route ineligible steps through the "
                 "synchronous sampling path."
             )
-        # Single-slot cache: the engine (queue depth 2) pops step k's async
-        # output before submitting step k+2, so the slot must be free here —
-        # occupied means outputs were consumed out of order and resolving the
-        # pending step would silently overwrite an unconsumed result.
+        # With queue depth two the engine must consume step k before
+        # submitting step k+2, or the single resolved output would be lost.
         if self._resolved is not None:
             raise RuntimeError(
                 "DecodePipeline resolved-output slot still occupied by serial "
                 f"{self._resolved[0]}; the engine must consume the previous "
                 "async output before another step is submitted."
             )
-        # The engine pops the previous step's async output only after this
-        # submit, so resolve it now into the single-slot cache.
+        # The next forward already reads the pending token on device. Backfill
+        # it now so penalties and bad words see the same token on the host.
         self.barrier()
+        step = build_step()
         self._pending = step
         self._pending_serial += 1
         self._rows = {entry.req_id: entry.row for entry in step.entries}
@@ -241,7 +241,7 @@ class DecodePipeline:
                 )
             perm.append(row)
 
-        tokens = pending.tokens
+        tokens = pending.sample.tokens
         if perm == list(range(tokens.shape[0])):
             gathered = tokens
         else:
@@ -286,10 +286,9 @@ class DecodePipeline:
         self._pending = None
         self._rows = {}
 
-        mx.eval(pending.tokens)
-        token_values = pending.tokens.tolist()
+        result = pending.sample.resolve()
         for entry in pending.entries:
-            value = int(token_values[entry.row])  # type: ignore[index]
+            value = result.token_ids[entry.row]
             if entry.state.token_ids[entry.token_index] != PENDING_TOKEN_PLACEHOLDER:
                 raise RuntimeError(
                     f"Pending token slot for request {entry.req_id!r} was "
@@ -297,7 +296,12 @@ class DecodePipeline:
                     "desynced."
                 )
             entry.state.token_ids[entry.token_index] = value
-            pending.batch.set_output(entry.output_idx, [value])
+            scores = (
+                result.logprobs.slice_request(entry.row, 1)
+                if result.logprobs is not None
+                else None
+            )
+            pending.batch.set_output(entry.output_idx, [value], scores)
 
         self._validate(pending.batch, pending.scheduler_output)
         output = self._build_output(pending.batch)

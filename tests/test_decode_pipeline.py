@@ -18,6 +18,7 @@ from vllm_metal.v1.decode_pipeline import (
     SchedulerStepShape,
 )
 from vllm_metal.v1.model_runner import RequestState, _ExecutionBatch
+from vllm_metal.v1.sampling_batch import SamplingBatch
 
 _CAPABLE_KWARGS = {
     "pipeline_enabled": True,
@@ -36,7 +37,6 @@ _CLEAN_STEP_KWARGS = {
     "has_encoder_inputs": False,
     "has_spec_tokens": False,
     "has_structured_output": False,
-    "native_sampling": True,
     "decode_req_ids": (),
 }
 
@@ -113,8 +113,8 @@ def _submit_step(
         )
     tokens = mx.array(token_values, dtype=mx.uint32)
     handle = pipeline.submit(
-        PendingSampleStep(
-            tokens=tokens,
+        lambda: PendingSampleStep(
+            sample=SamplingBatch(tokens),
             entries=tuple(entries),
             batch=batch,
             scheduler_output=_make_scheduler_output(req_ids),
@@ -156,7 +156,6 @@ class TestGate:
             ("has_encoder_inputs", True, "encoder inputs scheduled"),
             ("has_spec_tokens", True, "speculative decode"),
             ("has_structured_output", True, "structured output"),
-            ("native_sampling", False, "non-native sampling"),
         ],
     )
     def test_each_step_blocker_rejects_with_its_reason(self, flag, value, reason):

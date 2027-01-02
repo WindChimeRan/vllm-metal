@@ -7,11 +7,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 import mlx.core as mx
-import torch
 from vllm.v1.outputs import LogprobsTensors
 
 from vllm_metal.tensor_bridge import mlx_to_torch
-from vllm_metal.v1.sampling import Sampler
+from vllm_metal.v1.logprobs import token_scores
 
 _LOGITS_LOGPROBS_MODES = ("raw_logits", "processed_logits")
 
@@ -182,35 +181,18 @@ def gather_prompt_logprobs(
     num_logprobs: int,
     logprobs_mode: str = "raw_logprobs",
 ) -> LogprobsTensors:
-    """Score ``target_token_ids`` against ``logits_rows`` (one row per target).
-
-    Uses vLLM's own ``Sampler.compute_logprobs`` / ``gather_logprobs`` so the
-    returned tensors carry the same layout as the sampled-token logprobs:
-    column 0 is the target token, the rest are the top-``num_logprobs``
-    alternatives, and ``selected_token_ranks`` holds the target's 1-based rank.
-
-    In the ``observe_chunk`` example, ``K = num_logprobs``. Each ``logprobs[i, j]``
-    scores ``logprob_token_ids[i, j]``. A target in the top K appears twice.
-
-    ```text
-    Prompt row | Column 0 | Column 1 | Column 2 | ... | Column K
-    Position 3 |    P4    |  Top 1   |  Top 2   | ... |  Top K
-    Position 4 |    P5    |  Top 1   |  Top 2   | ... |  Top K
-    Position 5 |    P6    |  Top 1   |  Top 2   | ... |  Top K
-    Position 6 |    P7    |  Top 1   |  Top 2   | ... |  Top K
-    ```
-    """
+    """Column zero scores the known next token, followed by the top alternatives."""
     if logits_rows.ndim != 2 or logits_rows.shape[0] != len(target_token_ids):
         raise ValueError(
             "logits_rows must be (num_targets, vocab); got shape "
             f"{tuple(logits_rows.shape)} for {len(target_token_ids)} targets"
         )
-    mx.eval(logits_rows)
-    logits = mlx_to_torch(logits_rows.astype(mx.float32), device="cpu")
-    scores = (
-        logits
-        if logprobs_mode in _LOGITS_LOGPROBS_MODES
-        else Sampler.compute_logprobs(logits)
+    ids, scores, ranks = token_scores(
+        logits_rows, mx.array(target_token_ids), num_logprobs, logprobs_mode
     )
-    targets = torch.tensor(target_token_ids, dtype=torch.int64)
-    return Sampler.gather_logprobs(scores, num_logprobs, targets)
+    mx.eval(ids, scores, ranks)
+    return LogprobsTensors(
+        mlx_to_torch(ids, device="cpu"),
+        mlx_to_torch(scores, device="cpu"),
+        mlx_to_torch(ranks, device="cpu"),
+    )

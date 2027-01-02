@@ -33,9 +33,7 @@ available. Qwen MTP also masks stop tokens when proposing drafts.
 
 These methods currently have these Metal-specific constraints:
 
-- Requests with penalties, allowed-token IDs, bad words, `logit_bias` or sample
-  logprobs run without speculation. Setting `VLLM_METAL_NATIVE_SAMPLING=0`
-  limits speculation to greedy requests.
+- Requests with penalties, bad words or output logprobs run without speculation.
 - Scheduling must be synchronous. The Metal platform disables async scheduling
   when speculative decoding is configured.
 - Pipeline parallelism is not supported with speculative decoding.

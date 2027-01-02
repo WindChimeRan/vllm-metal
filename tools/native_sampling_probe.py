@@ -6,14 +6,10 @@ instance N times at the given temperature and counts completions containing
 any stray CJK-range character — the visible signature of a sampler picking
 an out-of-candidate vocab id on Qwen-family vocabularies.
 
-Usage (against a server with native sampling on, the default):
+Usage:
 
     vllm serve mlx-community/Qwen3.8-27B-4bit --max-num-seqs 8 &
     python tools/native_sampling_probe.py 60 0.7
-
-The request uses plain temperature/top-k/top-p sampling so it stays on the
-native path; pass ``--repetition-penalty`` to push it onto the torch
-fallback path instead.
 """
 
 from __future__ import annotations
